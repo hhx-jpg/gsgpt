@@ -185,6 +185,10 @@ class GPT(nn.Module):
         self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
         self.register_buffer("sin", sin, persistent=False)
 
+        cos_4d, sin_4d = self._precompute_4d_rotary_embeddings(8192, head_dim) # enough for large grids
+        self.register_buffer("cos_4d", cos_4d, persistent=False)
+        self.register_buffer("sin_4d", sin_4d, persistent=False)
+
     @torch.no_grad()
     def init_weights(self):
         """
@@ -234,6 +238,9 @@ class GPT(nn.Module):
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.cos, self.sin = cos, sin
 
+        cos_4d, sin_4d = self._precompute_4d_rotary_embeddings(8192, head_dim)
+        self.cos_4d, self.sin_4d = cos_4d, sin_4d
+
         # Cast embeddings to bf16: optimizer can tolerate it and it saves memory
         if self.transformer.wte.weight.device.type == "cuda":
             self.transformer.wte.to(dtype=torch.bfloat16)
@@ -255,6 +262,20 @@ class GPT(nn.Module):
         cos, sin = freqs.cos(), freqs.sin()
         cos, sin = cos.bfloat16(), sin.bfloat16() # keep them in bfloat16
         cos, sin = cos[None, :, None, :], sin[None, :, None, :] # add batch and head dims for later broadcasting
+        return cos, sin
+
+    def _precompute_4d_rotary_embeddings(self, max_coord, head_dim, base=10000, device=None):
+        if device is None:
+            device = self.transformer.wte.weight.device
+        # We split head_dim into 4 chunks: x, y, z, type. Each chunk has head_dim // 4 features.
+        # RoPE pairs consecutive features, so we need (head_dim // 4) // 2 = head_dim // 8 frequencies.
+        d = head_dim // 8
+        channel_range = torch.arange(0, d * 2, 2, dtype=torch.float32, device=device)
+        inv_freq = 1.0 / (base ** (channel_range / (d * 2)))
+        t = torch.arange(max_coord, dtype=torch.float32, device=device)
+        freqs = torch.outer(t, inv_freq)
+        cos, sin = freqs.cos(), freqs.sin()
+        cos, sin = cos.bfloat16(), sin.bfloat16()
         return cos, sin
 
     def _compute_window_sizes(self, config):
@@ -385,16 +406,32 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
-    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+    def forward(self, idx, targets=None, coords=None, kv_cache=None, loss_reduction='mean'):
         B, T = idx.size()
 
-        # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
-        assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
-        assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
-        assert self.cos.dtype == torch.bfloat16, "Rotary embeddings must be in bfloat16"
-        # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
-        T0 = 0 if kv_cache is None else kv_cache.get_pos()
-        cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
+        if coords is None:
+            # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
+            assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
+            assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
+            assert self.cos.dtype == torch.bfloat16, "Rotary embeddings must be in bfloat16"
+            # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
+            T0 = 0 if kv_cache is None else kv_cache.get_pos()
+            cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
+        else:
+            # coords is provided: (B, T, 4) where the 4 dims are x, y, z, type
+            assert coords.shape[-1] == 4, "Coords must have 4 dimensions (x,y,z,type)"
+            assert coords.device == self.cos_4d.device, f"Rotary embeddings and coords are on different devices"
+            x_coords, y_coords, z_coords, t_coords = coords.unbind(-1)
+            
+            cos_x, sin_x = self.cos_4d[x_coords], self.sin_4d[x_coords]
+            cos_y, sin_y = self.cos_4d[y_coords], self.sin_4d[y_coords]
+            cos_z, sin_z = self.cos_4d[z_coords], self.sin_4d[z_coords]
+            cos_t, sin_t = self.cos_4d[t_coords], self.sin_4d[t_coords]
+            
+            # Concat the 4 parts to get (B, T, head_dim//2), then unsqueeze for head broadcast shape (B, T, 1, head_dim//2)
+            cos = torch.cat([cos_x, cos_y, cos_z, cos_t], dim=-1).unsqueeze(-2)
+            sin = torch.cat([sin_x, sin_y, sin_z, sin_t], dim=-1).unsqueeze(-2)
+            cos_sin = (cos, sin)
 
         # Forward the trunk of the Transformer
         x = self.transformer.wte(idx) # embed current token
