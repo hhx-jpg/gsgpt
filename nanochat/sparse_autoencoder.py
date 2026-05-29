@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn as nn
 import MinkowskiEngine as ME
@@ -6,7 +7,8 @@ from .autoencoder import LFQ
 class Sparse3DAutoencoder(nn.Module):
     def __init__(self, in_channels, hidden_channels=128, codebook_size=4096):
         super().__init__()
-        
+        self.codebook_dim = int(math.log2(codebook_size))  # 12 for codebook_size=4096
+
         # 1. Sparse 3D CNN Encoder
         self.encoder = nn.Sequential(
             ME.MinkowskiConvolution(in_channels, hidden_channels, kernel_size=3, stride=1, dimension=3),
@@ -17,15 +19,15 @@ class Sparse3DAutoencoder(nn.Module):
             ME.MinkowskiBatchNorm(hidden_channels * 2),
             ME.MinkowskiReLU()
         )
-        
+
         # 2. Vector Quantization (LFQ) Layer
-        # LFQ expects dense tensors normally, but we can apply it to the features of the sparse tensor
+        # LFQ projects encoder output (hidden_channels*2) → codebook_dim (12) and binarizes via sign()
         self.lfq = LFQ(in_channels=hidden_channels * 2, codebook_size=codebook_size)
-    
+
         # 3. Sparse 3D CNN Decoder
+        # Input: codebook_dim (quantized binary latent from LFQ), NOT hidden_channels*2
         self.decoder = nn.Sequential(
-            # Upsample back to original resolution
-            ME.MinkowskiConvolutionTranspose(hidden_channels * 2, hidden_channels, kernel_size=3, stride=2, dimension=3),
+            ME.MinkowskiConvolutionTranspose(self.codebook_dim, hidden_channels, kernel_size=3, stride=2, dimension=3),
             ME.MinkowskiBatchNorm(hidden_channels),
             ME.MinkowskiReLU(),
             ME.MinkowskiConvolution(hidden_channels, in_channels, kernel_size=3, stride=1, dimension=3)
