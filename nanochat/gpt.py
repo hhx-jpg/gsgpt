@@ -37,6 +37,13 @@ class GPTConfig:
     # Characters: L=long (full context), S=short (half context)
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
+    # GSGPT dual-vocabulary mode: if set, the model uses separate position/feature
+    # embeddings and output heads for interleaved position+feature token sequences.
+    # When None (default), falls back to single-vocab standard GPT behavior.
+    pos_vocab_size: int | None = None   # position token vocabulary size
+    feat_vocab_size: int | None = None  # feature token vocabulary size
+    # Value embeddings (ResFormer-style): disabled for GSGPT per paper.
+    use_value_embeds: bool = True
 
 
 def norm(x):
@@ -71,7 +78,7 @@ class CausalSelfAttention(nn.Module):
         self.c_v = nn.Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
         self.c_proj = nn.Linear(self.n_embd, self.n_embd, bias=False)
         self.ve_gate_channels = 32
-        self.ve_gate = nn.Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
+        self.ve_gate = nn.Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if (has_ve(layer_idx, config.n_layer) and config.use_value_embeds) else None
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache):
         B, T, C = x.size()
@@ -155,26 +162,56 @@ class GPT(nn.Module):
         # Compute per-layer window sizes for sliding window attention
         # window_size is (left, right) tuple: (-1, 0) for full context, (N, 0) for sliding window
         self.window_sizes = self._compute_window_sizes(config)
-        # Pad vocab for efficiency (DDP, tensor cores). This is just an optimization - outputs are cropped in forward().
-        # https://huggingface.co/docs/transformers/main_classes/model#transformers.PreTrainedModel.resize_token_embeddings
-        padded_vocab_size = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
-        if padded_vocab_size != config.vocab_size:
-            print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
-        self.transformer = nn.ModuleDict({
-            "wte": nn.Embedding(padded_vocab_size, config.n_embd),
-            "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
-        })
-        self.lm_head = nn.Linear(config.n_embd, padded_vocab_size, bias=False)
+        # Dual-vocabulary mode (GSGPT): separate embeddings and heads for position vs feature tokens.
+        # When pos_vocab_size and feat_vocab_size are set, interleaved sequences use two vocabularies.
+        self.dual_vocab = config.pos_vocab_size is not None and config.feat_vocab_size is not None
+
+        if self.dual_vocab:
+            # Pad each vocab independently
+            padded_pos_vocab = ((config.pos_vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
+            padded_feat_vocab = ((config.feat_vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
+            self.padded_pos_vocab_size = padded_pos_vocab
+            self.padded_feat_vocab_size = padded_feat_vocab
+            self.transformer = nn.ModuleDict({
+                "wte_pos": nn.Embedding(padded_pos_vocab, config.n_embd),
+                "wte_feat": nn.Embedding(padded_feat_vocab, config.n_embd),
+                "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
+            })
+            self.lm_head_pos = nn.Linear(config.n_embd, padded_pos_vocab, bias=False)
+            self.lm_head_feat = nn.Linear(config.n_embd, padded_feat_vocab, bias=False)
+            # Value embeddings (ResFormer-style): only when enabled
+            if config.use_value_embeds:
+                head_dim = config.n_embd // config.n_head
+                kv_dim = config.n_kv_head * head_dim
+                self.value_embeds_pos = nn.ModuleDict({str(i): nn.Embedding(padded_pos_vocab, kv_dim) for i in range(config.n_layer) if has_ve(i, config.n_layer)})
+                self.value_embeds_feat = nn.ModuleDict({str(i): nn.Embedding(padded_feat_vocab, kv_dim) for i in range(config.n_layer) if has_ve(i, config.n_layer)})
+            else:
+                self.value_embeds_pos = nn.ModuleDict()
+                self.value_embeds_feat = nn.ModuleDict()
+        else:
+            # Standard single-vocab mode (original nanochat behavior)
+            padded_vocab_size = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
+            if padded_vocab_size != config.vocab_size:
+                print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
+            self.transformer = nn.ModuleDict({
+                "wte": nn.Embedding(padded_vocab_size, config.n_embd),
+                "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
+            })
+            self.lm_head = nn.Linear(config.n_embd, padded_vocab_size, bias=False)
+            # Value embeddings (ResFormer-style): only when enabled
+            if config.use_value_embeds:
+                head_dim = config.n_embd // config.n_head
+                kv_dim = config.n_kv_head * head_dim
+                self.value_embeds = nn.ModuleDict({str(i): nn.Embedding(padded_vocab_size, kv_dim) for i in range(config.n_layer) if has_ve(i, config.n_layer)})
+            else:
+                self.value_embeds = nn.ModuleDict()
+
         # Per-layer learnable scalars (inspired by modded-nanogpt)
         # resid_lambdas: scales the residual stream at each layer (init 1.0 = neutral)
         # x0_lambdas: blends initial embedding back in at each layer (init 0.0 = disabled)
         # Separate parameters so they can have different optimizer treatment
         self.resid_lambdas = nn.Parameter(torch.ones(config.n_layer))   # fake init, real init in init_weights()
         self.x0_lambdas = nn.Parameter(torch.zeros(config.n_layer))     # fake init, real init in init_weights()
-        # Value embeddings (ResFormer-style): alternating layers, last layer always included
-        head_dim = config.n_embd // config.n_head
-        kv_dim = config.n_kv_head * head_dim
-        self.value_embeds = nn.ModuleDict({str(i): nn.Embedding(padded_vocab_size, kv_dim) for i in range(config.n_layer) if has_ve(i, config.n_layer)})
         # To support meta device initialization, we init the rotary embeddings here, but it's just "fake" meta tensors only.
         # As for rotary_seq_len, these rotary embeddings are pretty small/cheap in memory,
         # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
@@ -206,8 +243,14 @@ class GPT(nn.Module):
         """
 
         # Embedding and unembedding
-        torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
-        torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
+        if self.dual_vocab:
+            torch.nn.init.normal_(self.transformer.wte_pos.weight, mean=0.0, std=1.0)
+            torch.nn.init.normal_(self.transformer.wte_feat.weight, mean=0.0, std=1.0)
+            torch.nn.init.normal_(self.lm_head_pos.weight, mean=0.0, std=0.001)
+            torch.nn.init.normal_(self.lm_head_feat.weight, mean=0.0, std=0.001)
+        else:
+            torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=1.0)
+            torch.nn.init.normal_(self.lm_head.weight, mean=0.0, std=0.001)
 
         # Transformer blocks: uniform init with bound = sqrt(3) * std (same standard deviation as normal)
         n_embd = self.config.n_embd
@@ -225,8 +268,14 @@ class GPT(nn.Module):
         self.x0_lambdas.fill_(0.1)      # 0.1 => small initial weight for skip connection to input embedding
 
         # Value embeddings (init like c_v: uniform with same std)
-        for ve in self.value_embeds.values():
-            torch.nn.init.uniform_(ve.weight, -s, s)
+        if self.dual_vocab:
+            for ve in self.value_embeds_pos.values():
+                torch.nn.init.uniform_(ve.weight, -s, s)
+            for ve in self.value_embeds_feat.values():
+                torch.nn.init.uniform_(ve.weight, -s, s)
+        else:
+            for ve in self.value_embeds.values():
+                torch.nn.init.uniform_(ve.weight, -s, s)
 
         # Gate weights init to zero so gates start at sigmoid(0) = 0.5, scaled by 2 -> 1.0 (neutral)
         for block in self.transformer.h:
@@ -242,16 +291,28 @@ class GPT(nn.Module):
         self.cos_4d, self.sin_4d = cos_4d, sin_4d
 
         # Cast embeddings to bf16: optimizer can tolerate it and it saves memory
-        if self.transformer.wte.weight.device.type == "cuda":
-            self.transformer.wte.to(dtype=torch.bfloat16)
-            for ve in self.value_embeds.values():
-                ve.to(dtype=torch.bfloat16)
+        if self.dual_vocab:
+            embed_device = self.transformer.wte_pos.weight.device.type
+        else:
+            embed_device = self.transformer.wte.weight.device.type
+        if embed_device == "cuda":
+            if self.dual_vocab:
+                self.transformer.wte_pos.to(dtype=torch.bfloat16)
+                self.transformer.wte_feat.to(dtype=torch.bfloat16)
+                for ve in self.value_embeds_pos.values():
+                    ve.to(dtype=torch.bfloat16)
+                for ve in self.value_embeds_feat.values():
+                    ve.to(dtype=torch.bfloat16)
+            else:
+                self.transformer.wte.to(dtype=torch.bfloat16)
+                for ve in self.value_embeds.values():
+                    ve.to(dtype=torch.bfloat16)
 
     def _precompute_rotary_embeddings(self, seq_len, head_dim, base=10000, device=None):
         # TODO: bump base theta more? e.g. 100K is more common more recently
         # autodetect the device from model embeddings
         if device is None:
-            device = self.transformer.wte.weight.device
+            device = self.get_device()
         # stride the channels
         channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
         inv_freq = 1.0 / (base ** (channel_range / head_dim))
@@ -266,7 +327,7 @@ class GPT(nn.Module):
 
     def _precompute_4d_rotary_embeddings(self, max_coord, head_dim, base=10000, device=None):
         if device is None:
-            device = self.transformer.wte.weight.device
+            device = self.get_device()
         # We split head_dim into 4 chunks: x, y, z, type. Each chunk has head_dim // 4 features.
         # RoPE pairs consecutive features, so we need (head_dim // 4) // 2 = head_dim // 8 frequencies.
         d = head_dim // 8
@@ -308,6 +369,8 @@ class GPT(nn.Module):
         return window_sizes
 
     def get_device(self):
+        if self.dual_vocab:
+            return self.transformer.wte_pos.weight.device
         return self.transformer.wte.weight.device
 
     def estimate_flops(self):
@@ -372,9 +435,14 @@ class GPT(nn.Module):
 
         # Separate out all parameters into groups
         matrix_params = list(self.transformer.h.parameters())
-        value_embeds_params = list(self.value_embeds.parameters())
-        embedding_params = list(self.transformer.wte.parameters())
-        lm_head_params = list(self.lm_head.parameters())
+        if self.dual_vocab:
+            embedding_params = list(self.transformer.wte_pos.parameters()) + list(self.transformer.wte_feat.parameters())
+            lm_head_params = list(self.lm_head_pos.parameters()) + list(self.lm_head_feat.parameters())
+            value_embeds_params = list(self.value_embeds_pos.parameters()) + list(self.value_embeds_feat.parameters())
+        else:
+            embedding_params = list(self.transformer.wte.parameters())
+            lm_head_params = list(self.lm_head.parameters())
+            value_embeds_params = list(self.value_embeds.parameters())
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
         assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params)
@@ -422,42 +490,79 @@ class GPT(nn.Module):
             assert coords.shape[-1] == 4, "Coords must have 4 dimensions (x,y,z,type)"
             assert coords.device == self.cos_4d.device, f"Rotary embeddings and coords are on different devices"
             x_coords, y_coords, z_coords, t_coords = coords.unbind(-1)
-            
+
             cos_x, sin_x = self.cos_4d[x_coords], self.sin_4d[x_coords]
             cos_y, sin_y = self.cos_4d[y_coords], self.sin_4d[y_coords]
             cos_z, sin_z = self.cos_4d[z_coords], self.sin_4d[z_coords]
             cos_t, sin_t = self.cos_4d[t_coords], self.sin_4d[t_coords]
-            
+
             # Concat the 4 parts to get (B, T, head_dim//2), then unsqueeze for head broadcast shape (B, T, 1, head_dim//2)
             cos = torch.cat([cos_x, cos_y, cos_z, cos_t], dim=-1).unsqueeze(-2)
             sin = torch.cat([sin_x, sin_y, sin_z, sin_t], dim=-1).unsqueeze(-2)
             cos_sin = (cos, sin)
 
-        # Forward the trunk of the Transformer
-        x = self.transformer.wte(idx) # embed current token
+        # Embed: dual-vocab mode uses separate embeddings for even (position) vs odd (feature) tokens
+        if self.dual_vocab:
+            x = torch.empty(B, T, self.config.n_embd, device=idx.device, dtype=self.transformer.wte_pos.weight.dtype)
+            x[:, 0::2] = self.transformer.wte_pos(idx[:, 0::2])
+            x[:, 1::2] = self.transformer.wte_feat(idx[:, 1::2])
+        else:
+            x = self.transformer.wte(idx)
+
         x = norm(x)
         x0 = x  # save initial normalized embedding for x0 residual
         for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
+            # Value embeddings: dual-vocab picks the right embedding per position
+            if self.dual_vocab:
+                layer_key = str(i)
+                ve = None
+                if layer_key in self.value_embeds_pos:
+                    kv_dim = self.config.n_kv_head * (self.config.n_embd // self.config.n_head)
+                    ve = torch.empty(B, T, kv_dim, device=idx.device, dtype=x.dtype)
+                    ve[:, 0::2] = self.value_embeds_pos[layer_key](idx[:, 0::2])
+                    ve[:, 1::2] = self.value_embeds_feat[layer_key](idx[:, 1::2])
+            else:
+                ve = self.value_embeds[str(i)](idx) if str(i) in self.value_embeds else None
             x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
         x = norm(x)
 
-        # Forward the lm_head (compute logits)
-        softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
-        logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
-        logits = logits[..., :self.config.vocab_size] # slice to remove padding
-        logits = logits.float() # switch to fp32 for logit softcap and loss computation
-        logits = softcap * torch.tanh(logits / softcap) # squash the logits
+        softcap = 15  # smoothly cap the logits to the range [-softcap, softcap]
 
-        if targets is not None:
-            # training: given the targets, compute and return the loss
-            # TODO experiment with chunked cross-entropy?
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
-            return loss
+        if self.dual_vocab:
+            # Position head → odd output positions (input was feature token, next token is position)
+            # Feature head → even output positions (input was position token, next token is feature)
+            logits_feat = self.lm_head_feat(x[:, 0::2]).float()
+            logits_pos  = self.lm_head_pos(x[:, 1::2]).float()
+            logits_feat = softcap * torch.tanh(logits_feat / softcap)
+            logits_pos  = softcap * torch.tanh(logits_pos / softcap)
+            logits_feat = logits_feat[..., :self.config.feat_vocab_size]
+            logits_pos  = logits_pos[..., :self.config.pos_vocab_size]
+
+            if targets is not None:
+                targets_feat = targets[:, 0::2]
+                targets_pos  = targets[:, 1::2]
+                loss_feat = F.cross_entropy(
+                    logits_feat.reshape(-1, logits_feat.size(-1)),
+                    targets_feat.reshape(-1), ignore_index=-1, reduction=loss_reduction)
+                loss_pos = F.cross_entropy(
+                    logits_pos.reshape(-1, logits_pos.size(-1)),
+                    targets_pos.reshape(-1), ignore_index=-1, reduction=loss_reduction)
+                return (loss_feat + loss_pos) / 2.0
+            else:
+                return logits_pos, logits_feat
         else:
-            # inference: just return the logits directly
-            return logits
+            # Standard single-vocab path
+            logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
+            logits = logits[..., :self.config.vocab_size] # slice to remove padding
+            logits = logits.float() # switch to fp32 for logit softcap and loss computation
+            logits = softcap * torch.tanh(logits / softcap) # squash the logits
+
+            if targets is not None:
+                loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
+                return loss
+            else:
+                return logits
 
     @torch.inference_mode()
     def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42):
@@ -466,6 +571,7 @@ class GPT(nn.Module):
         To make it super simple, let's assume:
         - batch size is 1
         - ids and the yielded tokens are simple Python lists and ints
+        In dual-vocab mode, alternates between position and feature head predictions.
         """
         assert isinstance(tokens, list)
         device = self.get_device()
@@ -474,9 +580,20 @@ class GPT(nn.Module):
             rng = torch.Generator(device=device)
             rng.manual_seed(seed)
         ids = torch.tensor([tokens], dtype=torch.long, device=device) # add batch dim
-        for _ in range(max_tokens):
-            logits = self.forward(ids) # (B, T, vocab_size)
-            logits = logits[:, -1, :] # (B, vocab_size)
+        for step in range(max_tokens):
+            if self.dual_vocab:
+                logits_pos, logits_feat = self.forward(ids)
+                # Sequence length T determines which head to use:
+                #   T even → next token is feature token (even index in output)
+                #   T odd  → next token is position token (odd index in output)
+                T = ids.size(1)
+                if T % 2 == 0:
+                    logits = logits_feat[:, -1, :]  # feature head, last even position
+                else:
+                    logits = logits_pos[:, -1, :]   # position head, last odd position
+            else:
+                logits = self.forward(ids) # (B, T, vocab_size)
+                logits = logits[:, -1, :] # (B, vocab_size)
             if top_k is not None and top_k > 0:
                 v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
                 logits[logits < v[:, [-1]]] = -float('Inf')
@@ -489,3 +606,5 @@ class GPT(nn.Module):
             ids = torch.cat((ids, next_ids), dim=1)
             token = next_ids.item()
             yield token
+            if token == 1:  # EOS_ID = 1
+                break
