@@ -1,0 +1,15 @@
+# Pure Python / wheel dependencies installed successfully in dl_env.
+ninja
+plyfile
+opencv-python
+imageio
+
+# Sparse convolution backend required by the AutoEncoder.
+# Current Windows dl_env cannot install this package: MinkowskiEngine 0.5.4
+# reports "Windows is currently not supported" during metadata generation.
+MinkowskiEngine==0.5.4
+
+# Gaussian splatting rasterizer required by re-rendering loss.
+# Not available on PyPI; install from the official GraphDECO source package.
+# Current dl_env is CPU-only torch and fails because CUDA_HOME is not set.
+diff-gaussian-rasterization @ git+https://github.com/graphdeco-inria/diff-gaussian-rasterization.git@59f5f77e3ddbac3ed9db93ec2cfe99ed6c5d121d

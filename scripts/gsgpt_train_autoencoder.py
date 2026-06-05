@@ -19,11 +19,35 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchvision
-import MinkowskiEngine as ME
+from torchvision.transforms.functional import resize
 
-from nanochat.gaussian_grid import project_gaussians_to_grid, GaussianEncodingHeads
-from nanochat.sparse_autoencoder import Sparse3DAutoencoder
-from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+from nanochat.gaussian_grid import project_gaussians_to_grid, GaussianEncodingHeads, make_minkowski_coords
+from nanochat.sparse_autoencoder import Sparse3DAutoencoder, occupancy_loss_for_logits
+from nanochat.serialization import GridSerializer
+
+try:
+    import MinkowskiEngine as ME
+except ImportError:  # pragma: no cover - depends on CUDA/Linux runtime
+    ME = None
+
+try:
+    from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+except ImportError:  # pragma: no cover - depends on CUDA extension runtime
+    GaussianRasterizationSettings = None
+    GaussianRasterizer = None
+
+
+def require_training_extensions():
+    missing = []
+    if ME is None:
+        missing.append("MinkowskiEngine")
+    if GaussianRasterizationSettings is None or GaussianRasterizer is None:
+        missing.append("diff_gaussian_rasterization")
+    if missing:
+        raise ImportError(
+            "GSGPT autoencoder training requires CUDA/Linux runtime extensions: "
+            + ", ".join(missing)
+        )
 
 
 # ==============================================================================
@@ -43,6 +67,8 @@ LAMBDA_PERC       = 0.3
 LAMBDA_OCC        = 1.0
 LAMBDA_LFQ        = 0.1
 NUM_RENDER_IMAGES = 12       # images per training step
+CAMERA_CANDIDATE_MULTIPLIER = 8
+MIN_ASE_CHUNK_COVERAGE = 0.4
 
 # --- Optimizer (GSGPT Sec 4.2) ---
 AE_LR             = 1e-4
@@ -52,7 +78,8 @@ COSINE_DECAY_TO   = 0.1               # decay to 10% of initial LR
 
 # --- LFQ ---
 CODEBOOK_SIZE     = 4096
-BASE_CHANNELS     = 32
+LATENT_VOXEL_SIZE = VOXEL_SIZE * 8
+LATENT_CHUNK_SIZE = (12, 16, 16)  # (Z, Y, X) for 2.4m x 3.2m x 3.2m scene chunks at 0.2m
 
 # --- Rendering ---
 RENDER_H          = 512
@@ -66,6 +93,69 @@ SH_DEGREE         = 0                 # no view-dependent effects for scenes
 # ==============================================================================
 # Data utilities
 # ==============================================================================
+
+def mode_settings(mode):
+    if mode == "scene":
+        return {
+            "num_render_images": 12,
+            "total_batch_size": 8,
+            "lambda_rgb": 7.5,
+            "lambda_perc": 0.3,
+            "chunk_voxels": CHUNK_VOXELS,
+            "latent_chunk_size": LATENT_CHUNK_SIZE,
+        }
+    if mode == "object":
+        return {
+            "num_render_images": 4,
+            "total_batch_size": 24,
+            "lambda_rgb": 12.5,
+            "lambda_perc": 0.1,
+            "chunk_voxels": (128, 128, 128),
+            "latent_chunk_size": (32, 32, 32),
+        }
+    raise ValueError(f"mode must be 'scene' or 'object', got {mode!r}")
+
+
+def validate_batch_sizes(device_batch_size, total_batch_size):
+    if device_batch_size <= 0 or total_batch_size <= 0:
+        raise ValueError("device_batch_size and total_batch_size must be positive")
+    if total_batch_size % device_batch_size != 0:
+        raise ValueError(
+            f"total_batch_size ({total_batch_size}) must be divisible by device_batch_size ({device_batch_size})"
+        )
+    return total_batch_size // device_batch_size
+
+
+def checkpoint_payload(step, model, encoding_heads, optimizer, config):
+    return {
+        "step": step,
+        "model": model.state_dict(),
+        "encoding_heads": encoding_heads.state_dict(),
+        "optimizer": optimizer.state_dict() if optimizer is not None else None,
+        "config": config,
+    }
+
+
+def run_smoke_test(mode="scene"):
+    settings = mode_settings(mode)
+    serializer = GridSerializer(settings["latent_chunk_size"], CODEBOOK_SIZE)
+    coords = torch.tensor([[0, 0, 0], [1, 2, 3], [15, 15, 11]], dtype=torch.long)
+    if mode == "object":
+        coords = torch.tensor([[0, 0, 0], [1, 2, 3], [31, 31, 31]], dtype=torch.long)
+    indices = torch.tensor([0, 42, CODEBOOK_SIZE - 1], dtype=torch.long)
+    pos_tokens, feat_tokens, sort_idx = serializer.encode(coords, indices)
+    seq, rope_coords, loss_mask = serializer.make_interleaved_sequence(pos_tokens, feat_tokens)
+    return {
+        "mode": mode,
+        "pos_tokens_shape": tuple(pos_tokens.shape),
+        "feat_tokens_shape": tuple(feat_tokens.shape),
+        "sequence_shape": tuple(seq.shape),
+        "rope_coords_shape": tuple(rope_coords.shape),
+        "loss_mask_true": int(loss_mask.sum().item()),
+        "sort_idx": sort_idx.tolist(),
+        "pos_vocab_size": serializer.pos_vocab_size,
+        "feat_vocab_size": serializer.feat_vocab_size,
+    }
 
 def load_scene_data(data_root, scene_name):
     """
@@ -103,13 +193,20 @@ def load_scene_data(data_root, scene_name):
     else:
         raise KeyError("Gaussian data missing 'positions'/'xyz' key")
 
+    shs = gaussians.get("shs", gaussians.get("features_rest", None))
+    colors = gaussians.get("colors", gaussians.get("color", gaussians.get("features_dc", None)))
+    if colors is None:
+        colors = torch.zeros(positions.shape[0], 3)
+    if colors.ndim == 3 and colors.shape[1] == 1 and colors.shape[2] == 3:
+        colors = colors[:, 0, :]
+
     return {
         "positions": positions,          # (N, 3)
         "scales":    gaussians["scales"],        # (N, 3) or (N, 6) [diagonal]
         "rotations": gaussians["rotations"],      # (N, 4) quaternions
         "opacities": gaussians["opacities"],      # (N, 1)
-        "shs":       gaussians.get("shs", gaussians.get("features_dc",
-                      torch.zeros(positions.shape[0], 1, 3))),  # (N, C, 3) or (N, C)
+        "colors":    colors,             # (N, 3)
+        "shs":       shs,                # optional (N, C) or (N, C, 3)
         "cameras":   cameras,
         "image_files": image_files,
     }
@@ -158,6 +255,239 @@ def sample_chunk(positions, chunk_voxels, voxel_size, min_occupancy=MIN_OCCUPANC
         (voxel_coords[:, 2] >= best_origin[2]) & (voxel_coords[:, 2] < best_origin[2] + cv_z)
     )
     return best_origin, in_chunk
+
+
+# ==============================================================================
+# Camera sampling and chunk-aware image masks (GSGPT Appendix C)
+# ==============================================================================
+
+def chunk_bounds_world(chunk_origin_voxel, chunk_voxels, voxel_size, device=None):
+    origin = torch.as_tensor(chunk_origin_voxel, dtype=torch.float32, device=device) * voxel_size
+    extent = torch.as_tensor(chunk_voxels, dtype=torch.float32, device=device) * voxel_size
+    return origin, origin + extent
+
+
+def chunk_bbox_corners(bounds_min, bounds_max):
+    xs = torch.stack([bounds_min[0], bounds_max[0]])
+    ys = torch.stack([bounds_min[1], bounds_max[1]])
+    zs = torch.stack([bounds_min[2], bounds_max[2]])
+    corners = torch.stack(torch.meshgrid(xs, ys, zs, indexing="ij"), dim=-1).reshape(-1, 3)
+    return corners
+
+
+def project_points_to_screen(points, camera, h, w):
+    transform = camera.get("full_proj_transform", camera.get("projection_matrix"))
+    if transform is None:
+        return None
+    transform = transform.to(device=points.device, dtype=points.dtype)
+    ones = torch.ones(points.shape[0], 1, device=points.device, dtype=points.dtype)
+    hom = torch.cat([points, ones], dim=-1)
+    clip = hom @ transform
+    valid = clip[:, 3].abs() > 1e-6
+    if not valid.any():
+        return None
+    ndc = clip[valid, :3] / clip[valid, 3:4].clamp_min(1e-6)
+    in_front = ndc[:, 2] >= -1.0
+    if not in_front.any():
+        return None
+    ndc = ndc[in_front]
+    x = (ndc[:, 0] * 0.5 + 0.5) * (w - 1)
+    y = (1.0 - (ndc[:, 1] * 0.5 + 0.5)) * (h - 1)
+    return torch.stack([x, y], dim=-1)
+
+
+def bbox_from_projected_points(points_2d, h, w):
+    if points_2d is None or points_2d.numel() == 0:
+        return None
+    x0 = points_2d[:, 0].min().clamp(0, w - 1)
+    x1 = points_2d[:, 0].max().clamp(0, w - 1)
+    y0 = points_2d[:, 1].min().clamp(0, h - 1)
+    y1 = points_2d[:, 1].max().clamp(0, h - 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return int(x0.floor().item()), int(y0.floor().item()), int(x1.ceil().item()), int(y1.ceil().item())
+
+
+def bbox_area_score(bbox, h, w):
+    if bbox is None:
+        return 0.0
+    x0, y0, x1, y1 = bbox
+    return max(0.0, (x1 - x0 + 1) * (y1 - y0 + 1) / float(h * w))
+
+
+def bbox_mask(bbox, h, w, device=None):
+    mask = torch.zeros(1, h, w, device=device, dtype=torch.float32)
+    if bbox is None:
+        return mask
+    x0, y0, x1, y1 = bbox
+    mask[:, y0:y1 + 1, x0:x1 + 1] = 1.0
+    return mask
+
+
+def depth_chunk_mask(depth_map, bounds_min, bounds_max, camera, h, w):
+    # Dataset depth conventions vary. Until camera-specific unprojection is
+    # wired, use the projected bbox and depth validity as a conservative mask.
+    bbox = projected_chunk_bbox(bounds_min, bounds_max, camera, h, w)
+    if bbox is None:
+        return None
+    mask = bbox_mask(bbox, h, w, device=depth_map.device)
+    if depth_map.ndim == 2:
+        depth_valid = depth_map.unsqueeze(0) > 0
+    else:
+        depth_valid = depth_map[:1] > 0
+    if depth_valid.shape[-2:] != (h, w):
+        depth_valid = resize(depth_valid.float(), [h, w]) > 0.5
+    return mask * depth_valid.to(dtype=mask.dtype)
+
+
+def projected_chunk_bbox(bounds_min, bounds_max, camera, h, w):
+    corners = chunk_bbox_corners(bounds_min, bounds_max)
+    points_2d = project_points_to_screen(corners, camera, h, w)
+    return bbox_from_projected_points(points_2d, h, w)
+
+
+def score_camera_for_chunk(camera, bounds_min, bounds_max, h, w, min_coverage=0.0):
+    bbox = projected_chunk_bbox(bounds_min, bounds_max, camera, h, w)
+    score = bbox_area_score(bbox, h, w)
+    if score < min_coverage:
+        score = 0.0
+    return score, bbox
+
+
+def sample_cameras_for_chunk(cameras, bounds_min, bounds_max, h, w, num_images, candidate_multiplier=8):
+    if len(cameras) == 0 or num_images <= 0:
+        return [], [], "none"
+
+    candidate_count = min(len(cameras), max(num_images, num_images * candidate_multiplier))
+    candidate_indices = random.sample(range(len(cameras)), candidate_count)
+    scored = []
+    for idx in candidate_indices:
+        score, bbox = score_camera_for_chunk(cameras[idx], bounds_min, bounds_max, h, w)
+        scored.append((idx, score, bbox))
+
+    positive = [item for item in scored if item[1] > 0]
+    if not positive:
+        chosen = scored[:num_images]
+        return [x[0] for x in chosen], [x[2] for x in chosen], "fallback_unscored"
+
+    weights = torch.tensor([x[1] for x in positive], dtype=torch.float32)
+    sample_count = min(num_images, len(positive))
+    sampled = torch.multinomial(weights, sample_count, replacement=False).tolist()
+    chosen = [positive[i] for i in sampled]
+    return [x[0] for x in chosen], [x[2] for x in chosen], "projected_bbox"
+
+
+def chunk_mask_for_camera(cam_raw, bbox, bounds_min, bounds_max, h, w, device):
+    depth = cam_raw.get("depth", cam_raw.get("depth_map", None))
+    if depth is not None:
+        depth = depth.to(device)
+        mask = depth_chunk_mask(depth, bounds_min.to(device), bounds_max.to(device), cam_raw, h, w)
+        if mask is not None and mask.sum() > 0:
+            return mask.to(device), "depth"
+    mask = bbox_mask(bbox, h, w, device=device)
+    if mask.sum() > 0:
+        return mask, "projected_bbox"
+    return torch.ones(1, h, w, device=device), "full_image_fallback"
+
+
+def masked_l1_loss(pred, target, mask):
+    mask = mask.to(device=pred.device, dtype=pred.dtype)
+    if mask.shape[-2:] != pred.shape[-2:]:
+        mask = resize(mask, list(pred.shape[-2:]))
+    denom = mask.sum().clamp_min(1.0) * pred.shape[0]
+    return (pred - target).abs().mul(mask).sum() / denom
+
+
+def build_latent_token_payload(latent_coords, indices, *, chunk_origin, voxel_size, latent_voxel_size, mode, chunk_size, codebook_size):
+    serializer = GridSerializer(chunk_size, codebook_size)
+    pos_tokens, feat_tokens, sort_idx = serializer.encode(latent_coords.long(), indices.long())
+    sequence, rope_coords, loss_mask = serializer.make_interleaved_sequence(pos_tokens, feat_tokens)
+    return {
+        "mode": mode,
+        "latent_coords": latent_coords[sort_idx].long().cpu(),
+        "indices": indices[sort_idx].long().cpu(),
+        "chunk_origin": torch.as_tensor(chunk_origin).long().cpu(),
+        "voxel_size": voxel_size,
+        "latent_voxel_size": latent_voxel_size,
+        "chunk_size": tuple(chunk_size),
+        "codebook_size": codebook_size,
+        "pos_tokens": pos_tokens.cpu(),
+        "feat_tokens": feat_tokens.cpu(),
+        "sequence": sequence.cpu(),
+        "rope_coords": rope_coords.cpu(),
+        "loss_mask": loss_mask.cpu(),
+    }
+
+
+def export_latents(args):
+    require_training_extensions()
+    device = torch.device(args.device_type or ("cuda" if torch.cuda.is_available() else "cpu"))
+    settings = mode_settings(args.mode)
+    scene_names = sorted([
+        d for d in os.listdir(args.data_root)
+        if os.path.isdir(os.path.join(args.data_root, d))
+    ])
+    if not scene_names:
+        raise FileNotFoundError(f"No scene folders found in {args.data_root}")
+
+    encoding_heads = GaussianEncodingHeads(mode=args.mode, sh_dim=12 if args.mode == "object" else 0).to(device)
+    model = Sparse3DAutoencoder(
+        in_channels=encoding_heads.out_dim,
+        mode=args.mode,
+        codebook_size=CODEBOOK_SIZE,
+    ).to(device)
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    model.load_state_dict(checkpoint["model"])
+    encoding_heads.load_state_dict(checkpoint["encoding_heads"])
+    model.eval()
+    encoding_heads.eval()
+
+    os.makedirs(args.out_dir, exist_ok=True)
+    exported = []
+    with torch.no_grad():
+        for scene_name in scene_names:
+            scene_data = load_scene_data(args.data_root, scene_name)
+            if scene_data is None:
+                continue
+            positions = scene_data["positions"].to(device)
+            scales = scene_data["scales"].to(device)
+            rotations = scene_data["rotations"].to(device)
+            opacities = scene_data["opacities"].to(device)
+            colors = scene_data["colors"].to(device)
+
+            chunk_origin, chunk_mask = sample_chunk(positions, settings["chunk_voxels"], VOXEL_SIZE)
+            chunk_pos = positions[chunk_mask]
+            chunk_origin_world = chunk_origin.float().to(device) * VOXEL_SIZE
+            chunk_pos_rel = chunk_pos - chunk_origin_world.unsqueeze(0)
+            voxel_coords, voxel_features = project_gaussians_to_grid(
+                chunk_pos_rel,
+                scales[chunk_mask],
+                rotations[chunk_mask],
+                opacities[chunk_mask],
+                colors[chunk_mask],
+                voxel_size=VOXEL_SIZE,
+                encoding_heads=encoding_heads,
+            )
+            me_coords = make_minkowski_coords(voxel_coords, batch_index=0)
+            sparse_in = ME.SparseTensor(features=voxel_features, coordinates=me_coords)
+            latent_sparse = model.encode(sparse_in)
+            _, _, indices = model.quantize(latent_sparse)
+            latent_coords = latent_sparse.C[:, 1:].long()
+            payload = build_latent_token_payload(
+                latent_coords,
+                indices,
+                chunk_origin=chunk_origin,
+                voxel_size=VOXEL_SIZE,
+                latent_voxel_size=LATENT_VOXEL_SIZE,
+                mode=args.mode,
+                chunk_size=settings["latent_chunk_size"],
+                codebook_size=CODEBOOK_SIZE,
+            )
+            out_path = os.path.join(args.out_dir, f"{scene_name}_latents.pt")
+            torch.save(payload, out_path)
+            exported.append(out_path)
+            print(f"exported {out_path}")
+    return exported
 
 
 # ==============================================================================
@@ -290,8 +620,12 @@ class VGGPerceptualLoss(nn.Module):
 # ==============================================================================
 
 def train(args):
+    require_training_extensions()
     device = torch.device(args.device_type or ("cuda" if torch.cuda.is_available() else "cpu"))
     print(f"Device: {device}")
+    settings = mode_settings(args.mode)
+    effective_total_batch_size = args.total_batch_size or settings["total_batch_size"]
+    grad_accum = validate_batch_sizes(args.device_batch_size, effective_total_batch_size)
 
     # --- Discover scenes ---
     scene_names = sorted([
@@ -304,21 +638,17 @@ def train(args):
     scene_data = load_scene_data(args.data_root, scene_names[0])
     if scene_data is None:
         raise FileNotFoundError(f"No valid data found in {args.data_root}")
-    # Compute effective in_channels from one Gaussian
-    sh_dim = scene_data["shs"].shape[-1]
-    if scene_data["shs"].ndim == 3:  # (N, C, 3) format
-        sh_dim = scene_data["shs"].shape[1] * 3
-    in_channels = 3 + 3 + 4 + 1 + sh_dim  # offset + scale + rot + opacity + sh
-    print(f"  in_channels: {in_channels} (sh_dim={sh_dim})")
+    # Scene training does not model view-dependent appearance; use color only.
+    encoding_heads = GaussianEncodingHeads(mode=args.mode, sh_dim=12 if args.mode == "object" else 0).to(device)
+    in_channels = encoding_heads.out_dim
+    print(f"  encoded in_channels: {in_channels}")
 
     # --- Build model ---
     model = Sparse3DAutoencoder(
         in_channels=in_channels,
-        base_channels=BASE_CHANNELS,
+        mode=args.mode,
         codebook_size=CODEBOOK_SIZE,
     ).to(device)
-    # Encoding heads (per-Gaussian, GSGPT Appendix C)
-    encoding_heads = GaussianEncodingHeads(sh_dim=sh_dim, hidden_dim=32).to(device)
     # Perceptual loss
     perceptual_loss_fn = VGGPerceptualLoss().to(device)
 
@@ -339,13 +669,13 @@ def train(args):
         return AE_LR * (COSINE_DECAY_TO + (1 - COSINE_DECAY_TO) * 0.5 * (1 + math.cos(math.pi * progress)))
 
     # --- Training loop ---
-    grad_accum = args.total_batch_size // args.device_batch_size
     print(f"\nTraining: {total_steps} steps, device_batch={args.device_batch_size}, "
-          f"grad_accum={grad_accum}, total_batch={args.total_batch_size}")
+          f"grad_accum={grad_accum}, total_batch={effective_total_batch_size}")
 
     start_time = time.time()
     step = 0
     scene_idx = 0
+    mask_fallback_modes_seen = set()
 
     while step < total_steps:
         optimizer.zero_grad()
@@ -365,7 +695,7 @@ def train(args):
             scales    = scene_data["scales"].to(device)
             rotations = scene_data["rotations"].to(device)
             opacities = scene_data["opacities"].to(device)
-            shs       = scene_data["shs"].to(device)
+            colors    = scene_data["colors"].to(device)
             cameras   = scene_data["cameras"]
 
             # --- Chunk sampling ---
@@ -377,55 +707,56 @@ def train(args):
             chunk_scales    = scales[chunk_mask]
             chunk_rotations = rotations[chunk_mask]
             chunk_opacities = opacities[chunk_mask]
-            chunk_shs       = shs[chunk_mask]
+            chunk_colors    = colors[chunk_mask]
 
             if chunk_pos.shape[0] < 4:
                 continue  # too few Gaussians
 
             # --- Project to sparse grid ---
             voxel_coords, voxel_features = project_gaussians_to_grid(
-                chunk_pos_rel, chunk_scales, chunk_rotations, chunk_opacities, chunk_shs,
+                chunk_pos_rel, chunk_scales, chunk_rotations, chunk_opacities, chunk_colors,
                 voxel_size=VOXEL_SIZE, encoding_heads=encoding_heads,
             )
             # Build ME.SparseTensor
             # MinkowskiEngine expects coords as (batch_idx, x, y, z)
-            batch_idx = torch.zeros(voxel_coords.shape[0], 1, dtype=torch.int32, device=device)
-            me_coords = torch.cat([batch_idx, voxel_coords.int()], dim=-1)
+            me_coords = make_minkowski_coords(voxel_coords, batch_index=0)
             sparse_in = ME.SparseTensor(features=voxel_features, coordinates=me_coords)
 
             # --- Autoencoder forward ---
-            quantized_features, indices, pred_scales, pred_rotations, pred_opacities, pred_shs, occ_logits = \
-                model(sparse_in)
-
-            M = pred_scales.shape[0]  # number of predicted voxels
+            ae_out = model(sparse_in)
+            quantized_features = ae_out["quantized_latents"]
+            indices = ae_out["indices"]
+            pred = ae_out["pred"]
+            occ_logits = ae_out["occ_logits"]
 
             # --- Convert predicted voxel features back to Gaussians ---
             # Voxel coordinates are the same as input (or decoded coordinates)
             # For reconstruction, predicted Gaussians are at voxel centers + predicted offsets
             pred_voxel_centers = (voxel_coords.float() + 0.5) * VOXEL_SIZE
-            pred_positions = pred_voxel_centers + pred_scales[:, :3]  # first 3 of scales as offsets hack
-
-            # Colors from SH: use DC component (first 3 channels if SH format)
-            pred_sh_flat = pred_shs
-            if pred_shs.shape[-1] >= 3:
-                pred_colors = torch.sigmoid(pred_shs[:, :3])  # RGB in [0, 1]
-            else:
-                pred_colors = torch.sigmoid(pred_shs.expand(-1, 3))
-
-            pred_opacities_sig = torch.sigmoid(pred_opacities)
+            pred_positions = pred_voxel_centers + pred["offset"]
+            pred_scales = pred["scale"]
+            pred_rotations = pred["rotation"]
+            pred_opacities = pred["opacity"]
+            pred_colors = pred["color"]
 
             # --- Camera sampling (GSGPT Appendix C) ---
-            # Score cameras by visible chunk area, sample proportionally
-            num_available = min(len(cameras), 48)  # sample from up to 48 cameras
-            num_needed = min(NUM_RENDER_IMAGES, num_available)
-            # Simple heuristic: pick random cameras (replace with chunk-visibility scoring)
-            cam_indices = random.sample(range(num_available), num_needed)
+            bounds_min, bounds_max = chunk_bounds_world(chunk_origin, CHUNK_VOXELS, VOXEL_SIZE, device=device)
+            num_needed = min(settings["num_render_images"], len(cameras))
+            cam_indices, cam_bboxes, camera_sampling_mode = sample_cameras_for_chunk(
+                cameras,
+                bounds_min.detach().cpu(),
+                bounds_max.detach().cpu(),
+                RENDER_H,
+                RENDER_W,
+                num_needed,
+                candidate_multiplier=CAMERA_CANDIDATE_MULTIPLIER,
+            )
 
             # --- Render & compute RGB + perceptual losses ---
             loss_rgb = 0.0
             loss_perc = 0.0
 
-            for ci in cam_indices:
+            for ci, chunk_bbox in zip(cam_indices, cam_bboxes):
                 cam_raw = cameras[ci]
                 cam_dict = build_camera_dict(cam_raw)
 
@@ -437,43 +768,48 @@ def train(args):
                 # Render predicted Gaussians
                 pred_img = render_gaussians(
                     pred_positions, pred_scales, pred_rotations,
-                    pred_opacities_sig, pred_colors, cam_dict, RENDER_H, RENDER_W,
+                    pred_opacities, pred_colors, cam_dict, RENDER_H, RENDER_W,
                 )
                 pred_img = pred_img.clamp(0, 1)
 
-                # TODO: mask rendered/GT images to chunk region using depth maps
-                # For now: full-image loss
-                loss_rgb += F.l1_loss(pred_img, gt_img)
+                chunk_mask_img, mask_mode = chunk_mask_for_camera(
+                    cam_raw,
+                    chunk_bbox,
+                    bounds_min,
+                    bounds_max,
+                    pred_img.shape[-2],
+                    pred_img.shape[-1],
+                    device,
+                )
+                if mask_mode not in mask_fallback_modes_seen and mask_mode != "depth":
+                    print(f"  chunk mask fallback: {mask_mode} (camera_sampling={camera_sampling_mode})")
+                    mask_fallback_modes_seen.add(mask_mode)
+
+                loss_rgb += masked_l1_loss(pred_img, gt_img, chunk_mask_img)
                 loss_perc += perceptual_loss_fn(
-                    pred_img.unsqueeze(0), gt_img.unsqueeze(0)
+                    (pred_img * chunk_mask_img).unsqueeze(0),
+                    (gt_img * chunk_mask_img).unsqueeze(0),
                 )
 
             loss_rgb = loss_rgb / num_needed
             loss_perc = loss_perc / num_needed
 
             # --- Occupancy loss (BCE) ---
-            loss_occ = 0.0
-            for occ_logit in occ_logits:
-                occ_pred = occ_logit.F  # (M_up, 1) logits
-                # Target: all voxels present in the decoded grid are "occupied"
-                occ_target = torch.ones_like(occ_pred)
-                loss_occ += F.binary_cross_entropy_with_logits(occ_pred, occ_target)
-
-            loss_occ = loss_occ / len(occ_logits)
+            loss_occ = occupancy_loss_for_logits(
+                occ_logits,
+                me_coords,
+                downsample_stages=model.config.downsample_stages,
+            )
 
             # --- LFQ entropy loss (GSGPT Eq. 1) ---
-            # Encourages uniform codebook usage
-            # L_LFQ from the LFQ module: we approximate with entropy of the code usage
-            unique_counts = torch.bincount(indices, minlength=CODEBOOK_SIZE).float()
-            probs = unique_counts / unique_counts.sum()
-            entropy = -(probs * torch.log(probs + 1e-10)).sum()
-            max_entropy = math.log(CODEBOOK_SIZE)
-            loss_lfq = F.softplus(max_entropy - entropy + 5)  # offset softplus per paper
+            # LFQ returns a normalized codebook usage loss; Eq. 1 wraps it with
+            # an offset softplus to keep the term positive.
+            loss_lfq = F.softplus(model.lfq.codebook_usage_loss(indices) + 5)
 
             # --- Combined loss (GSGPT Eq. 1) ---
             loss = (
-                LAMBDA_RGB  * loss_rgb +
-                LAMBDA_PERC * loss_perc +
+                settings["lambda_rgb"] * loss_rgb +
+                settings["lambda_perc"] * loss_perc +
                 LAMBDA_OCC  * loss_occ +
                 LAMBDA_LFQ  * loss_lfq
             ) / grad_accum
@@ -503,10 +839,20 @@ def train(args):
             os.makedirs(args.out_dir, exist_ok=True)
             ckpt = os.path.join(args.out_dir, f"ae_step{step:06d}.pt")
             torch.save({
-                "step": step,
-                "model": model.state_dict(),
-                "encoding_heads": encoding_heads.state_dict(),
-                "optimizer": optimizer.state_dict(),
+                **checkpoint_payload(
+                    step,
+                    model,
+                    encoding_heads,
+                    optimizer,
+                    {
+                        "mode": args.mode,
+                        "codebook_size": CODEBOOK_SIZE,
+                        "voxel_size": VOXEL_SIZE,
+                        "latent_voxel_size": LATENT_VOXEL_SIZE,
+                        "chunk_voxels": settings["chunk_voxels"],
+                        "latent_chunk_size": settings["latent_chunk_size"],
+                    },
+                )
             }, ckpt)
             print(f"  Saved: {ckpt}")
 
@@ -522,12 +868,19 @@ def train(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="GSGPT Autoencoder Training")
 
-    parser.add_argument("--data-root", type=str, required=True,
+    parser.add_argument("--data-root", type=str, default="",
                         help="Root directory containing per-scene folders")
+    parser.add_argument("--mode", type=str, choices=["scene", "object"], default="scene")
+    parser.add_argument("--smoke-test", action="store_true",
+                        help="Run a local CPU-safe serializer/config smoke test and exit")
+    parser.add_argument("--export-latents", action="store_true",
+                        help="Encode scenes to latent grid tokens and exit")
+    parser.add_argument("--checkpoint", type=str, default="",
+                        help="Autoencoder checkpoint path for --export-latents")
     parser.add_argument("--device-batch-size", type=int, default=1,
                         help="Samples per device per step")
-    parser.add_argument("--total-batch-size", type=int, default=8,
-                        help="Effective batch size (paper: 8 for scenes)")
+    parser.add_argument("--total-batch-size", type=int, default=0,
+                        help="Effective batch size (default: paper setting per mode)")
     parser.add_argument("--num-iterations", type=int, default=200000,
                         help="Total training steps")
     parser.add_argument("--device-type", type=str, default="",
@@ -537,4 +890,15 @@ if __name__ == "__main__":
     parser.add_argument("--out-dir", type=str, default="runs/gsgpt_ae")
 
     args = parser.parse_args()
-    train(args)
+    if args.smoke_test:
+        print(run_smoke_test(args.mode))
+    elif args.export_latents:
+        if not args.data_root:
+            raise ValueError("--data-root is required for --export-latents")
+        if not args.checkpoint:
+            raise ValueError("--checkpoint is required for --export-latents")
+        export_latents(args)
+    else:
+        if not args.data_root:
+            raise ValueError("--data-root is required for training")
+        train(args)
