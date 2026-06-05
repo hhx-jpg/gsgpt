@@ -419,25 +419,21 @@ def train(args):
             sparse_in = ME.SparseTensor(features=voxel_features, coordinates=me_coords)
 
             # --- Autoencoder forward ---
-            quantized_features, indices, pred_scales, pred_rotations, pred_opacities, pred_shs, occ_logits = \
-                model(sparse_in)
-
-            M = pred_scales.shape[0]  # number of predicted voxels
+            ae_out = model(sparse_in)
+            quantized_features = ae_out["quantized_latents"]
+            indices = ae_out["indices"]
+            pred = ae_out["pred"]
+            occ_logits = ae_out["occ_logits"]
 
             # --- Convert predicted voxel features back to Gaussians ---
             # Voxel coordinates are the same as input (or decoded coordinates)
             # For reconstruction, predicted Gaussians are at voxel centers + predicted offsets
             pred_voxel_centers = (voxel_coords.float() + 0.5) * VOXEL_SIZE
-            pred_positions = pred_voxel_centers + pred_scales[:, :3]  # first 3 of scales as offsets hack
-
-            # Colors from SH: use DC component (first 3 channels if SH format)
-            pred_sh_flat = pred_shs
-            if pred_shs.shape[-1] >= 3:
-                pred_colors = torch.sigmoid(pred_shs[:, :3])  # RGB in [0, 1]
-            else:
-                pred_colors = torch.sigmoid(pred_shs.expand(-1, 3))
-
-            pred_opacities_sig = torch.sigmoid(pred_opacities)
+            pred_positions = pred_voxel_centers + pred["offset"]
+            pred_scales = pred["scale"]
+            pred_rotations = pred["rotation"]
+            pred_opacities = pred["opacity"]
+            pred_colors = pred["color"]
 
             # --- Camera sampling (GSGPT Appendix C) ---
             # Score cameras by visible chunk area, sample proportionally
@@ -462,7 +458,7 @@ def train(args):
                 # Render predicted Gaussians
                 pred_img = render_gaussians(
                     pred_positions, pred_scales, pred_rotations,
-                    pred_opacities_sig, pred_colors, cam_dict, RENDER_H, RENDER_W,
+                    pred_opacities, pred_colors, cam_dict, RENDER_H, RENDER_W,
                 )
                 pred_img = pred_img.clamp(0, 1)
 

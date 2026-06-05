@@ -129,11 +129,9 @@
 
 这些内容不再作为“新建任务”，但必须作为待办修正：
 
-1. 当前 decoder heads 是 `MinkowskiConvolution(1x1)`，不是论文 Appendix C 的“两层 64-channel Residual MLP + final Linear”。
-2. 当前训练脚本中位置重建使用了 `pred_scales[:, :3]` 作为 offset hack，需要改为独立 offset head。
-3. 当前 occupancy loss target 全部置 1，尚未按各尺度真实 occupancy 坐标构造 BCE target。
-4. 当前 camera sampling 是随机采样，尚未实现 8x 候选可见性评分。
-5. 当前 RGB/perceptual loss 是 full-image loss，尚未按 chunk/depth mask 限制监督区域。
+1. 当前 occupancy loss target 全部置 1，尚未按各尺度真实 occupancy 坐标构造 BCE target。
+2. 当前 camera sampling 是随机采样，尚未实现 8x 候选可见性评分。
+3. 当前 RGB/perceptual loss 是 full-image loss，尚未按 chunk/depth mask 限制监督区域。
 
 ### 2.3 当前进度判断
 
@@ -510,9 +508,49 @@ conda run -n dl_env python -m pytest tests/test_lfq.py tests/test_gaussian_grid.
 Commit:
 
 ```bash
-git add nanochat/sparse_autoencoder.py scripts/gsgpt_train_autoencoder.py tests
+git add nanochat/sparse_autoencoder.py scripts/gsgpt_train_autoencoder.py tests docs/AutoEncoder.md
 git commit -m "feat: add gaussian decoder heads for autoencoder reconstruction"
 ```
+
+执行结果（2026-06-05）：
+
+1. 已在 `nanochat/sparse_autoencoder.py` 中新增：
+   - `DenseResidualMLP`
+   - `GaussianDecoderHead`
+   - `GaussianDecoderHeads`
+2. 已将临时 `MinkowskiConvolution(1x1)` prediction heads 替换为 Appendix C 风格 MLP heads：
+   - input feature dim `128`
+   - hidden dim `64`
+   - `ResidualMLP(64)`
+   - `ResidualMLP(64)`
+   - final `Linear`
+3. 已实现输出字段：
+   - `offset: (N,3)`
+   - `scale: (N,3)` + softplus
+   - `rotation: (N,4)` + quaternion normalize
+   - `opacity: (N,1)` + sigmoid
+   - `color: (N,3)` + sigmoid
+   - object-only `sh: (N,12)`
+4. final projection 已使用 zero weight 初始化，并设置 conservative bias：
+   - offset/color/opacity/sh 默认 `0`
+   - scale 默认 `-4` 后 softplus
+   - rotation 默认 identity quaternion bias
+5. `Sparse3DAutoencoder.forward(...)` 现在返回 dict：
+   - `quantized_latents`
+   - `indices`
+   - `pred`
+   - `occ_logits`
+6. 已同步 `scripts/gsgpt_train_autoencoder.py`：
+   - 使用 `pred["offset"]` 进行 `voxel center + offset`
+   - 已移除 `pred_scales[:, :3]` 位置 hack
+   - scene color 直接来自 `pred["color"]`
+7. 已扩展 `tests/test_sparse_autoencoder_config.py` 覆盖 decoder heads。
+
+```bash
+conda run -n dl_env python -m pytest tests/test_lfq.py tests/test_gaussian_grid.py tests/test_sparse_autoencoder_config.py -q
+```
+
+结果：`18 passed`。
 
 ### Step 6. 修正 occupancy supervision 与 pruning 接口
 

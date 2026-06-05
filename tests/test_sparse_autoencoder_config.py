@@ -1,7 +1,9 @@
 import pytest
+import torch
 
 from nanochat.gaussian_grid import OBJECT_FEATURE_DIM, SCENE_FEATURE_DIM
 from nanochat.sparse_autoencoder import (
+    GaussianDecoderHeads,
     Sparse3DAutoencoder,
     is_minkowski_available,
     resolve_autoencoder_config,
@@ -46,3 +48,32 @@ def test_sparse_autoencoder_has_clear_error_without_minkowski():
 
     with pytest.raises(ImportError, match="MinkowskiEngine is required"):
         Sparse3DAutoencoder(mode="scene")
+
+
+def test_scene_gaussian_decoder_heads_match_attribute_contract():
+    heads = GaussianDecoderHeads(feature_dim=128, mode="scene")
+    features = torch.randn(6, 128)
+
+    pred = heads(features)
+
+    assert set(pred) == {"offset", "scale", "rotation", "opacity", "color"}
+    assert pred["offset"].shape == (6, 3)
+    assert pred["scale"].shape == (6, 3)
+    assert pred["rotation"].shape == (6, 4)
+    assert pred["opacity"].shape == (6, 1)
+    assert pred["color"].shape == (6, 3)
+    assert pred["scale"].min() > 0
+    assert pred["opacity"].min() >= 0
+    assert pred["opacity"].max() <= 1
+    assert pred["color"].min() >= 0
+    assert pred["color"].max() <= 1
+    assert torch.allclose(pred["rotation"].norm(dim=-1), torch.ones(6), atol=1e-6)
+
+
+def test_object_gaussian_decoder_heads_include_sh():
+    heads = GaussianDecoderHeads(feature_dim=128, mode="object")
+    features = torch.randn(4, 128)
+
+    pred = heads(features)
+
+    assert pred["sh"].shape == (4, 12)

@@ -11,6 +11,7 @@ from typing import Literal
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from .autoencoder import LFQ
 from .gaussian_grid import OBJECT_FEATURE_DIM, SCENE_FEATURE_DIM
@@ -162,6 +163,96 @@ class UpBlock(nn.Module):
         return x, occ_logits
 
 
+class DenseResidualMLP(nn.Module):
+    """Dense residual MLP block used by Appendix C decoder heads."""
+
+    def __init__(self, channels: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(channels, channels),
+            nn.ReLU(),
+            nn.Linear(channels, channels),
+        )
+        self.act = nn.ReLU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(x + self.net(x))
+
+
+class GaussianDecoderHead(nn.Module):
+    """
+    Appendix C decoder head:
+      Linear feature_dim -> 64
+      ResidualMLP(64)
+      ResidualMLP(64)
+      Linear -> attribute_dim
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        out_dim: int,
+        *,
+        hidden_dim: int = 64,
+        activation: Literal["identity", "softplus", "sigmoid", "normalize_quaternion"] = "identity",
+        bias_init: float = 0.0,
+    ):
+        super().__init__()
+        self.activation = activation
+        self.input = nn.Sequential(nn.Linear(in_dim, hidden_dim), nn.ReLU())
+        self.res1 = DenseResidualMLP(hidden_dim)
+        self.res2 = DenseResidualMLP(hidden_dim)
+        self.output = nn.Linear(hidden_dim, out_dim)
+        nn.init.zeros_(self.output.weight)
+        nn.init.constant_(self.output.bias, bias_init)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        x = self.input(features)
+        x = self.res1(x)
+        x = self.res2(x)
+        x = self.output(x)
+        if self.activation == "softplus":
+            return F.softplus(x) + 1e-6
+        if self.activation == "sigmoid":
+            return torch.sigmoid(x)
+        if self.activation == "normalize_quaternion":
+            fallback = torch.zeros_like(x)
+            fallback[..., 0] = 1.0
+            norm = x.norm(dim=-1, keepdim=True)
+            return torch.where(norm > 1e-6, x / norm.clamp_min(1e-6), fallback)
+        return x
+
+
+class GaussianDecoderHeads(nn.Module):
+    """Per-attribute Gaussian prediction heads operating on decoded sparse features."""
+
+    def __init__(self, feature_dim: int, *, mode: Mode = "scene"):
+        super().__init__()
+        if mode not in {"scene", "object"}:
+            raise ValueError(f"mode must be 'scene' or 'object', got {mode!r}")
+        self.mode = mode
+        self.offset = GaussianDecoderHead(feature_dim, 3, bias_init=0.0)
+        self.scale = GaussianDecoderHead(feature_dim, 3, activation="softplus", bias_init=-4.0)
+        self.rotation = GaussianDecoderHead(feature_dim, 4, activation="normalize_quaternion", bias_init=0.0)
+        with torch.no_grad():
+            self.rotation.output.bias[0] = 1.0
+        self.opacity = GaussianDecoderHead(feature_dim, 1, activation="sigmoid", bias_init=0.0)
+        self.color = GaussianDecoderHead(feature_dim, 3, activation="sigmoid", bias_init=0.0)
+        self.sh = GaussianDecoderHead(feature_dim, 12, bias_init=0.0) if mode == "object" else None
+
+    def forward(self, decoded_features: torch.Tensor) -> dict[str, torch.Tensor]:
+        out = {
+            "offset": self.offset(decoded_features),
+            "scale": self.scale(decoded_features),
+            "rotation": self.rotation(decoded_features),
+            "opacity": self.opacity(decoded_features),
+            "color": self.color(decoded_features),
+        }
+        if self.sh is not None:
+            out["sh"] = self.sh(decoded_features)
+        return out
+
+
 class Sparse3DAutoencoder(nn.Module):
     """
     GSGPT sparse CNN AutoEncoder backbone.
@@ -239,13 +330,7 @@ class Sparse3DAutoencoder(nn.Module):
             ResBlock(cfg.decoded_feature_dim, cfg.decoded_feature_dim, dimension),
         )
 
-        # Temporary simple prediction heads. Step 5 replaces these with the
-        # Appendix C residual MLP heads and adds offset/color-specific outputs.
-        self.head_scales = me.MinkowskiConvolution(cfg.decoded_feature_dim, 3, kernel_size=1, dimension=dimension)
-        self.head_rotations = me.MinkowskiConvolution(cfg.decoded_feature_dim, 4, kernel_size=1, dimension=dimension)
-        self.head_opacities = me.MinkowskiConvolution(cfg.decoded_feature_dim, 1, kernel_size=1, dimension=dimension)
-        attr_tail_dim = 12 if cfg.mode == "object" else 3
-        self.head_tail = me.MinkowskiConvolution(cfg.decoded_feature_dim, attr_tail_dim, kernel_size=1, dimension=dimension)
+        self.gaussian_heads = GaussianDecoderHeads(cfg.decoded_feature_dim, mode=cfg.mode)
 
     def encode(self, sparse_tensor):
         x = self.stem(sparse_tensor)
@@ -278,20 +363,9 @@ class Sparse3DAutoencoder(nn.Module):
         quantized_sparse, quantized_latents, indices = self.quantize(latent_sparse)
         decoded, occ_logits = self.decode(quantized_sparse)
 
-        pred_scales = self.head_scales(decoded).F
-        pred_rotations = self.head_rotations(decoded).F
-        pred_opacities = self.head_opacities(decoded).F
-        pred_tail = self.head_tail(decoded).F
+        pred = self.gaussian_heads(decoded.F)
 
-        return (
-            quantized_latents,
-            indices,
-            pred_scales,
-            pred_rotations,
-            pred_opacities,
-            pred_tail,
-            occ_logits,
-        )
+        return {"quantized_latents": quantized_latents, "indices": indices, "pred": pred, "occ_logits": occ_logits}
 
 
 if __name__ == "__main__":
