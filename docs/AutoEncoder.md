@@ -270,6 +270,27 @@ git add nanochat/gaussian_grid.py tests
 git commit -m "feat: define gaussian autoencoder feature contract"
 ```
 
+执行结果（2026-06-05）：
+
+1. 已在 `nanochat/gaussian_grid.py` 中新增 `GaussianAttributes` 数据契约。
+2. 已支持 scene/object 字段标准化：
+   - scene: `xyz`、`scale`、`rotation`、`opacity`、`color`
+   - object: 额外 `sh: (N,12)`
+3. 已实现基础 feature representation：
+   - scale 保证 world-space positive size
+   - opacity 转为 logit space 并 clamp 到 `[-10,10]`
+   - color clamp 到 `[0,1]`
+   - quaternion normalize，零范数 fallback 到 identity quaternion
+   - offset 由 voxel center 计算，为 unbounded world-space value
+4. 已新增 `pack_gaussian_features(...)` / `unpack_gaussian_features(...)`。
+5. 已新增本地纯 PyTorch 单元测试：
+
+```bash
+conda run -n dl_env python -m pytest tests/test_gaussian_grid.py -q
+```
+
+结果：`4 passed`。
+
 ### Step 2. 修正 Gaussian voxelization 与 encoder heads
 
 目标：
