@@ -21,7 +21,7 @@ import torch.nn.functional as F
 import torchvision
 import MinkowskiEngine as ME
 
-from nanochat.gaussian_grid import project_gaussians_to_grid, GaussianEncodingHeads
+from nanochat.gaussian_grid import project_gaussians_to_grid, GaussianEncodingHeads, make_minkowski_coords
 from nanochat.sparse_autoencoder import Sparse3DAutoencoder
 from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 
@@ -103,13 +103,20 @@ def load_scene_data(data_root, scene_name):
     else:
         raise KeyError("Gaussian data missing 'positions'/'xyz' key")
 
+    shs = gaussians.get("shs", gaussians.get("features_rest", None))
+    colors = gaussians.get("colors", gaussians.get("color", gaussians.get("features_dc", None)))
+    if colors is None:
+        colors = torch.zeros(positions.shape[0], 3)
+    if colors.ndim == 3 and colors.shape[1] == 1 and colors.shape[2] == 3:
+        colors = colors[:, 0, :]
+
     return {
         "positions": positions,          # (N, 3)
         "scales":    gaussians["scales"],        # (N, 3) or (N, 6) [diagonal]
         "rotations": gaussians["rotations"],      # (N, 4) quaternions
         "opacities": gaussians["opacities"],      # (N, 1)
-        "shs":       gaussians.get("shs", gaussians.get("features_dc",
-                      torch.zeros(positions.shape[0], 1, 3))),  # (N, C, 3) or (N, C)
+        "colors":    colors,             # (N, 3)
+        "shs":       shs,                # optional (N, C) or (N, C, 3)
         "cameras":   cameras,
         "image_files": image_files,
     }
@@ -304,12 +311,10 @@ def train(args):
     scene_data = load_scene_data(args.data_root, scene_names[0])
     if scene_data is None:
         raise FileNotFoundError(f"No valid data found in {args.data_root}")
-    # Compute effective in_channels from one Gaussian
-    sh_dim = scene_data["shs"].shape[-1]
-    if scene_data["shs"].ndim == 3:  # (N, C, 3) format
-        sh_dim = scene_data["shs"].shape[1] * 3
-    in_channels = 3 + 3 + 4 + 1 + sh_dim  # offset + scale + rot + opacity + sh
-    print(f"  in_channels: {in_channels} (sh_dim={sh_dim})")
+    # Scene training does not model view-dependent appearance; use color only.
+    encoding_heads = GaussianEncodingHeads(mode="scene").to(device)
+    in_channels = encoding_heads.out_dim
+    print(f"  encoded in_channels: {in_channels}")
 
     # --- Build model ---
     model = Sparse3DAutoencoder(
@@ -317,8 +322,6 @@ def train(args):
         base_channels=BASE_CHANNELS,
         codebook_size=CODEBOOK_SIZE,
     ).to(device)
-    # Encoding heads (per-Gaussian, GSGPT Appendix C)
-    encoding_heads = GaussianEncodingHeads(sh_dim=sh_dim, hidden_dim=32).to(device)
     # Perceptual loss
     perceptual_loss_fn = VGGPerceptualLoss().to(device)
 
@@ -365,7 +368,7 @@ def train(args):
             scales    = scene_data["scales"].to(device)
             rotations = scene_data["rotations"].to(device)
             opacities = scene_data["opacities"].to(device)
-            shs       = scene_data["shs"].to(device)
+            colors    = scene_data["colors"].to(device)
             cameras   = scene_data["cameras"]
 
             # --- Chunk sampling ---
@@ -377,20 +380,19 @@ def train(args):
             chunk_scales    = scales[chunk_mask]
             chunk_rotations = rotations[chunk_mask]
             chunk_opacities = opacities[chunk_mask]
-            chunk_shs       = shs[chunk_mask]
+            chunk_colors    = colors[chunk_mask]
 
             if chunk_pos.shape[0] < 4:
                 continue  # too few Gaussians
 
             # --- Project to sparse grid ---
             voxel_coords, voxel_features = project_gaussians_to_grid(
-                chunk_pos_rel, chunk_scales, chunk_rotations, chunk_opacities, chunk_shs,
+                chunk_pos_rel, chunk_scales, chunk_rotations, chunk_opacities, chunk_colors,
                 voxel_size=VOXEL_SIZE, encoding_heads=encoding_heads,
             )
             # Build ME.SparseTensor
             # MinkowskiEngine expects coords as (batch_idx, x, y, z)
-            batch_idx = torch.zeros(voxel_coords.shape[0], 1, dtype=torch.int32, device=device)
-            me_coords = torch.cat([batch_idx, voxel_coords.int()], dim=-1)
+            me_coords = make_minkowski_coords(voxel_coords, batch_index=0)
             sparse_in = ME.SparseTensor(features=voxel_features, coordinates=me_coords)
 
             # --- Autoencoder forward ---

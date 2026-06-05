@@ -289,7 +289,7 @@ git commit -m "feat: define gaussian autoencoder feature contract"
 conda run -n dl_env python -m pytest tests/test_gaussian_grid.py -q
 ```
 
-结果：`4 passed`。
+结果：`8 passed`。
 
 ### Step 2. 修正 Gaussian voxelization 与 encoder heads
 
@@ -327,6 +327,34 @@ Commit:
 git add nanochat/gaussian_grid.py tests
 git commit -m "feat: implement paper-aligned gaussian voxel encoder heads"
 ```
+
+执行结果（2026-06-05）：
+
+1. 已将 `GaussianEncodingHeads` 改为 Appendix C 对齐实现：
+   - 每个属性 `Linear` 后按输入维度 `16x` 扩展
+   - 后接保持维度的 `ResidualMLP`
+2. Scene encoder 输出维度已固定为 `224`：
+   - offset `48`
+   - scale `48`
+   - rotation `64`
+   - opacity `16`
+   - color `48`
+3. Object encoder 输出维度已固定为 `416`：
+   - scene feature `224`
+   - first-order SH `192`
+4. 已移除 `project_gaussians_to_grid(...)` 上的 `@torch.no_grad()`，保证 learned encoder heads 可训练。
+5. 已保留 voxel 内随机子采样与 mean-pooling。
+6. 已新增 `make_minkowski_coords(...)`，输出 `(batch,x,y,z)` int32 坐标。
+7. 已同步 `scripts/gsgpt_train_autoencoder.py` 的调用接口：
+   - scene 使用 color feature
+   - 不再把 SH 当作第 5 个位置参数传入 scene encoder
+8. 已新增/扩展本地纯 PyTorch 单元测试：
+
+```bash
+conda run -n dl_env python -m pytest tests/test_gaussian_grid.py -q
+```
+
+结果：`8 passed`。
 
 ### Step 3. 修正 Sparse CNN AutoEncoder 主干
 

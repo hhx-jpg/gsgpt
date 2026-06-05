@@ -19,6 +19,8 @@ from typing import Mapping
 EPS = 1e-6
 OPACITY_LOGIT_MIN = -10.0
 OPACITY_LOGIT_MAX = 10.0
+SCENE_FEATURE_DIM = 224
+OBJECT_FEATURE_DIM = 416
 
 
 @dataclass(frozen=True)
@@ -223,48 +225,138 @@ def unpack_gaussian_features(features: torch.Tensor, *, sh_dim: int = 0) -> dict
     return out
 
 
+class ResidualMLP(nn.Module):
+    """Residual MLP block used by GaussianGPT attribute heads."""
+
+    def __init__(self, dim: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.ReLU(),
+            nn.Linear(dim, dim),
+        )
+        self.act = nn.ReLU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.act(x + self.net(x))
+
+
+class AttributeEncoderHead(nn.Module):
+    """Linear 16x expansion followed by a same-width residual MLP."""
+
+    def __init__(self, in_dim: int, expansion: int = 16):
+        super().__init__()
+        out_dim = in_dim * expansion
+        self.out_dim = out_dim
+        self.net = nn.Sequential(
+            nn.Linear(in_dim, out_dim),
+            nn.ReLU(),
+            ResidualMLP(out_dim),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
 class GaussianEncodingHeads(nn.Module):
     """
-    Lightweight per-attribute encoding heads for a single Gaussian's properties.
-    Encodes each attribute group into a hidden dim, then fuses via concatenation + linear.
+    Paper-aligned per-attribute Gaussian encoder heads.
 
-    Input attributes (total dims = 3+3+4+1+C):
-      - position_offset : 3  (relative to voxel center)
-      - scale           : 3
-      - rotation        : 4  (quaternion)
-      - opacity         : 1
-      - sh              : C  (spherical harmonics coefficients)
+    Appendix C states that each attribute is expanded by a factor of 16 with a
+    linear layer, then passed through a residual MLP preserving dimensionality.
+
+    Scene output:
+      offset 48 + scale 48 + rotation 64 + opacity 16 + color 48 = 224
+
+    Object output:
+      scene 224 + first-order SH 192 = 416
     """
 
-    def __init__(self, sh_dim: int, hidden_dim: int = 32):
+    def __init__(
+        self,
+        sh_dim: int = 0,
+        *,
+        mode: str = "scene",
+        expansion: int = 16,
+        hidden_dim: int | None = None,
+    ):
         super().__init__()
-        self.pos_head = nn.Linear(3, hidden_dim)
-        self.scale_head = nn.Linear(3, hidden_dim)
-        self.rot_head = nn.Linear(4, hidden_dim)
-        self.opacity_head = nn.Linear(1, hidden_dim)
-        self.sh_head = nn.Linear(sh_dim, hidden_dim)
-        self.fuse = nn.Linear(hidden_dim * 5, hidden_dim * 2)
+        if mode not in {"scene", "object"}:
+            raise ValueError(f"mode must be 'scene' or 'object', got {mode!r}")
+        if hidden_dim is not None:
+            raise ValueError("hidden_dim is deprecated; GaussianGPT uses 16x per-attribute expansion")
+        if mode == "object" and sh_dim != 12:
+            raise ValueError(f"object mode expects first-order SH with sh_dim=12, got {sh_dim}")
+        if mode == "scene" and sh_dim not in {0, 12}:
+            raise ValueError("scene mode does not use SH; pass sh_dim=0")
 
-    def forward(self, pos_offset, scales, rotations, opacities, shs):
-        f_pos = F.relu(self.pos_head(pos_offset))
-        f_scale = F.relu(self.scale_head(scales))
-        f_rot = F.relu(self.rot_head(rotations))
-        f_opacity = F.relu(self.opacity_head(opacities))
-        f_sh = F.relu(self.sh_head(shs))
-        combined = torch.cat([f_pos, f_scale, f_rot, f_opacity, f_sh], dim=-1)
-        return F.relu(self.fuse(combined))
+        self.mode = mode
+        self.sh_dim = sh_dim if mode == "object" else 0
+        self.pos_head = AttributeEncoderHead(3, expansion)
+        self.scale_head = AttributeEncoderHead(3, expansion)
+        self.rot_head = AttributeEncoderHead(4, expansion)
+        self.opacity_head = AttributeEncoderHead(1, expansion)
+        self.color_head = AttributeEncoderHead(3, expansion)
+        self.sh_head = AttributeEncoderHead(self.sh_dim, expansion) if self.sh_dim else None
+        self.out_dim = (
+            self.pos_head.out_dim
+            + self.scale_head.out_dim
+            + self.rot_head.out_dim
+            + self.opacity_head.out_dim
+            + self.color_head.out_dim
+            + (self.sh_head.out_dim if self.sh_head is not None else 0)
+        )
+
+    def forward(self, pos_offset, scales, rotations, opacities, colors, shs=None):
+        pos_offset = _expect_last_dim("pos_offset", pos_offset, 3)
+        scales = scale_to_world_size(scales)
+        rotations = normalize_quaternion(rotations)
+        opacities = opacity_to_logit(opacities)
+        colors = _canonical_color(colors)
+
+        parts = [
+            self.pos_head(pos_offset),
+            self.scale_head(scales),
+            self.rot_head(rotations),
+            self.opacity_head(opacities),
+            self.color_head(colors),
+        ]
+        if self.sh_head is not None:
+            if shs is None:
+                raise ValueError("object GaussianEncodingHeads requires shs")
+            shs = _expect_last_dim("shs", _flatten_sh(shs), self.sh_dim)
+            parts.append(self.sh_head(shs))
+        return torch.cat(parts, dim=-1)
 
 
-@torch.no_grad()
+def make_minkowski_coords(voxel_coords: torch.Tensor, batch_index: int | torch.Tensor = 0) -> torch.Tensor:
+    """Build MinkowskiEngine-style integer coordinates: (batch, x, y, z)."""
+    if voxel_coords.ndim != 2 or voxel_coords.shape[-1] != 3:
+        raise ValueError(f"voxel_coords must have shape (N, 3), got {tuple(voxel_coords.shape)}")
+    voxel_coords = voxel_coords.int()
+    if torch.is_tensor(batch_index):
+        batch = batch_index.to(device=voxel_coords.device, dtype=torch.int32)
+        if batch.ndim == 0:
+            batch = batch.expand(voxel_coords.shape[0])
+        if batch.shape != (voxel_coords.shape[0],):
+            raise ValueError(f"batch_index tensor must have shape (N,), got {tuple(batch.shape)}")
+        batch = batch.unsqueeze(-1)
+    else:
+        batch = torch.full((voxel_coords.shape[0], 1), int(batch_index), device=voxel_coords.device, dtype=torch.int32)
+    return torch.cat([batch, voxel_coords], dim=-1)
+
+
 def project_gaussians_to_grid(
     positions,        # (N, 3)  float, world XYZ
     scales,           # (N, 3)  float
     rotations,        # (N, 4)  float, quaternions
     opacities,        # (N, 1)  float
-    shs,              # (N, C)  float, spherical harmonics
+    colors,           # (N, 3)  float, RGB color
     voxel_size=0.025,           # base voxel size in metres (paper default 0.025m)
     max_gaussians_per_voxel=8,  # random subsample cap per voxel
     encoding_heads=None,        # optional pre-built GaussianEncodingHeads module
+    shs=None,                   # (N, 12) object-only first-order SH
+    generator=None,
 ):
     """
     Project an unstructured set of 3D Gaussians into a sparse voxel feature grid.
@@ -273,9 +365,7 @@ def project_gaussians_to_grid(
         voxel_coords  : (M, 3)  int, occupied voxel indices (i, j, k)
         voxel_features: (M, D)  float, aggregated feature per voxel
     """
-    N = positions.shape[0]
     device = positions.device
-    dtype = positions.dtype
 
     # ---- 1. Assign to voxels, compute relative offsets ----
     voxel_indices, pos_offsets = voxelize_positions(positions, voxel_size)
@@ -283,11 +373,17 @@ def project_gaussians_to_grid(
     # ---- 2. Per-Gaussian encoding ----
     if encoding_heads is None:
         # Raw concat fallback: no learned encoding heads, just pack attributes
-        features = torch.cat([pos_offsets, scales, rotations, opacities, shs], dim=-1)
+        attrs = GaussianAttributes(
+            xyz=_expect_last_dim("positions", positions, 3),
+            scale=scale_to_world_size(scales),
+            rotation=normalize_quaternion(rotations),
+            opacity=opacity_to_logit(opacities),
+            color=_canonical_color(colors),
+            sh=_flatten_sh(shs) if shs is not None else None,
+        )
+        features = pack_gaussian_features(attrs, pos_offsets)
     else:
-        features = encoding_heads(pos_offsets, scales, rotations, opacities, shs)
-
-    D = features.shape[-1]
+        features = encoding_heads(pos_offsets, scales, rotations, opacities, colors, shs=shs)
 
     # ---- 3. Random subsample within each voxel, then mean-pool ----
     # Find unique voxels and map each gaussian to its voxel ID
@@ -304,12 +400,11 @@ def project_gaussians_to_grid(
     boundaries = torch.cat([
         torch.tensor([0], device=device),
         torch.where(sorted_inv[1:] != sorted_inv[:-1])[0] + 1,
-        torch.tensor([N], device=device),
+        torch.tensor([features.shape[0]], device=device),
     ])
 
-    voxel_features = torch.zeros(M, D, device=device, dtype=dtype)
-    rng = torch.Generator(device=device)
-
+    pooled_features = []
+    rng = generator if generator is not None else torch.Generator(device=device)
     for v in range(M):
         start, end = boundaries[v].item(), boundaries[v + 1].item()
         count = end - start
@@ -319,8 +414,9 @@ def project_gaussians_to_grid(
             # Random subsample
             perm = torch.randperm(count, generator=rng, device=device)[:max_gaussians_per_voxel]
             pooled = sorted_feats[start:end][perm].mean(dim=0)
-        voxel_features[v] = pooled
+        pooled_features.append(pooled)
 
+    voxel_features = torch.stack(pooled_features, dim=0)
     return unique_coords, voxel_features
 
 
@@ -331,22 +427,33 @@ if __name__ == "__main__":
     scales = torch.rand(N, 3)
     rotations = torch.randn(N, 4)
     opacities = torch.rand(N, 1)
-    shs = torch.randn(N, 16)
+    colors = torch.rand(N, 3)
+    shs = torch.randn(N, 12)
 
     # Without encoding heads
     coords, feats = project_gaussians_to_grid(
-        positions, scales, rotations, opacities, shs, voxel_size=0.1
+        positions, scales, rotations, opacities, colors, voxel_size=0.1
     )
     print(f"=== Without encoding heads ===")
     print(f"  Gaussians: {N}, Occupied voxels: {coords.shape[0]}")
     print(f"  Voxel feature dim: {feats.shape[1]}")
 
-    # With encoding heads
-    heads = GaussianEncodingHeads(sh_dim=16, hidden_dim=32)
+    # With scene encoding heads
+    heads = GaussianEncodingHeads(mode="scene")
     coords2, feats2 = project_gaussians_to_grid(
-        positions, scales, rotations, opacities, shs,
+        positions, scales, rotations, opacities, colors,
         voxel_size=0.1, encoding_heads=heads,
     )
-    print(f"=== With encoding heads ===")
+    print(f"=== With scene encoding heads ===")
     print(f"  Gaussians: {N}, Occupied voxels: {coords2.shape[0]}")
     print(f"  Voxel feature dim: {feats2.shape[1]}")
+
+    # With object encoding heads
+    object_heads = GaussianEncodingHeads(mode="object", sh_dim=12)
+    coords3, feats3 = project_gaussians_to_grid(
+        positions, scales, rotations, opacities, colors,
+        voxel_size=0.1, encoding_heads=object_heads, shs=shs,
+    )
+    print(f"=== With object encoding heads ===")
+    print(f"  Gaussians: {N}, Occupied voxels: {coords3.shape[0]}")
+    print(f"  Voxel feature dim: {feats3.shape[1]}")
