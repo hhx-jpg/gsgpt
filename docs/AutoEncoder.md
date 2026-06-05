@@ -1,0 +1,565 @@
+# GaussianGPT AutoEncoder 复现执行手册
+
+本文档基于根目录 `gsgpt.pdf` 核验后重写，目标是把 AutoEncoder 部分从“论文蓝图”整理成可执行、可验收、可提交的工程任务。
+
+当前约束：
+
+- 可用环境：`conda activate dl_env`
+- 缺失依赖：写入 `requirements.txt`，并在 `dl_env` 中安装
+- 本文档只保留 AutoEncoder 相关待办；新 pull 中已经存在且无需新建的任务已从待办区移除
+- 代码实现需等确认后再执行
+
+---
+
+## 1. 论文核验结论
+
+依据：`gsgpt.pdf` Section 3.1、Section 4.2、Appendix C。
+
+### 1.1 论文确定项
+
+1. 输入是连续 3D Gaussian primitives，属性包括 position、opacity、size/scale、rotation、color。
+2. Gaussian 按位置分配到世界坐标网格的 voxel 中。
+3. 绝对位置需要替换为相对 voxel center 的 offset。
+4. 一个 voxel 中存在多个 Gaussian 时，需要随机子采样，再形成 voxel 级输入特征。
+5. 每个 Gaussian 属性使用独立轻量 encoder head；head 输出 concat 后进入 sparse 3D CNN。
+6. Encoder/Decoder 继承 L3DG 的 sparse 3D CNN 结构。
+7. GaussianGPT 用 LFQ 替代 L3DG 的 VQ。
+8. Encoder 输出 `z` 通过 sign 离散成 0/1，并映射为 codebook index。
+9. Decoder 上采样层中有 occupancy prediction，用 BCE 监督。
+10. 重建监督由重渲染损失、occupancy loss、LFQ entropy loss 组成。
+11. Scene autoencoder:
+    - base voxel size: `0.025 m`
+    - 3 个 downsampling stages
+    - latent voxel size: `0.20 m`
+    - scene 不建模 view-dependent appearance
+    - codebook size: `4096`
+    - `lambda_rgb=7.5`
+    - `lambda_perc=0.3`
+    - 每 step 12 张图
+    - effective batch size: 8
+12. Object autoencoder:
+    - 128^3 grid
+    - 2 个 downsampling stages
+    - 使用 first-order spherical harmonics
+    - codebook size: `4096`
+    - `lambda_rgb=12.5`
+    - `lambda_perc=0.1`
+    - 每 step 4 张图
+    - effective batch size: 24
+13. `lambda_occ=1.0`、`lambda_lfq=0.1` 对 scene/object 相同。
+14. AutoEncoder 使用 Adam，初始学习率 `1e-4`，cosine decay 到初始值的 10%。
+15. Chunk sampling:
+    - 每 step 最多采样 10 个候选 chunk
+    - AutoEncoder 最小 occupancy threshold 为 `0.2`
+    - 若无候选满足阈值，使用 occupancy 最高的 chunk
+16. Camera sampling:
+    - 按 chunk 可见性优先采样
+    - 3D-FRONT 使用 depth map 与 chunk 边界计算可见区域
+    - 采样 `8x` 候选图像后按可见分数比例采样
+    - ASE 使用 projected chunk bounding box heuristic
+17. Encoder head:
+    - 每个属性先 `Linear`
+    - 维度扩大 `16x`
+    - 后接保持维度的 Residual MLP block
+18. Decoder head:
+    - 每个属性独立 head
+    - 两个 64-channel Residual MLP block
+    - 最后 Linear 到属性维度
+    - 预测 scale、opacity、quaternion、color、coordinate offset、可选 SH
+19. Feature representation:
+    - scale 使用 world-space size，并通过 softplus activation
+    - opacity 在 logit space，clamp 到 `[-10, 10]`
+    - color clamp 到 `[0, 1]`
+    - quaternion 标准化
+    - offset 是 unbounded world-space value
+    - 各特征需缩放到相近量级以稳定训练
+
+### 1.2 论文未完全公开、需要工程推断的项
+
+1. L3DG residual block 的精确实现细节。
+2. LFQ 中 4-channel latent 与 4096 codebook index 的精确 bit allocation。
+3. LFQ entropy loss 的完整实现细节。
+4. occupancy pruning 的 inference threshold。
+5. decoder occupancy target 在 MinkowskiEngine 坐标图上的精确构造方式。
+6. final projection bias 的具体常数。
+
+默认复现策略：
+
+- 对论文确定项严格实现。
+- 对未公开项采用可解释、可测试、可配置的实现，并在代码注释中标注为 inferred。
+- LFQ 默认实现为：`latent_channels=4`，通过独立 bit projection 生成 `log2(4096)=12` 个 bit logits，STE 离散成 token index，再通过 projection 回到 4-channel quantized latent 供 decoder 使用。该映射是工程推断，不声称为论文原始实现。
+
+---
+
+## 2. 新 pull 后代码完成度核查
+
+### 2.1 已存在，已从待办中新建类任务移除
+
+以下内容已经在当前代码目录中出现，后续不再安排“从零新建”，只安排修正、补全和测试：
+
+1. AutoEncoder 相关文件已存在：
+   - `nanochat/autoencoder.py`
+   - `nanochat/sparse_autoencoder.py`
+   - `nanochat/gaussian_grid.py`
+   - `scripts/gsgpt_train_autoencoder.py`
+2. 基础 Gaussian-to-grid 投影函数已存在：
+   - `project_gaussians_to_grid(...)`
+   - 当前已支持 voxel assignment、relative offset、unique voxel 聚合、每 voxel 随机子采样骨架
+3. 基础 Gaussian 属性 encoder head 已存在：
+   - `GaussianEncodingHeads`
+   - 当前是统一 `hidden_dim=32` 的简化版
+4. Sparse CNN block 骨架已存在：
+   - `ResBlock`
+   - `DownBlock`
+   - `UpBlock`
+   - `Sparse3DAutoencoder`
+5. LFQ 类骨架已存在：
+   - `LFQ.forward(...)`
+   - `LFQ.indices_to_latents(...)`
+6. AutoEncoder 训练脚本骨架已存在：
+   - chunk sampling
+   - VGG perceptual loss
+   - Gaussian rasterizer 调用
+   - Adam + cosine decay
+   - checkpoint 保存
+7. GPT 侧 latent token serialization 已存在，且不属于本阶段 AutoEncoder 待办：
+   - `nanochat/serialization.py`
+
+### 2.2 已存在但不能视为完成的关键问题
+
+这些内容不再作为“新建任务”，但必须作为待办修正：
+
+1. `Sparse3DAutoencoder` 当前使用 `base_channels=32`，实际通道路径是 `32->64->128->256->512`，与手册期望的论文复现主路径 `input->128->256->512->4` 不一致。
+2. 当前 `to_latent` 输出为 `codebook_dim=12`，但论文和现有手册核验结论需要保留 `latent_channels=4` 与 `codebook_size=4096` 的区分。
+3. 当前 LFQ 直接把输入投影到 12 bit，未提供 4-channel quantized latent 回写 decoder 的清晰接口。
+4. 当前 `GaussianEncodingHeads` 未按属性维度 `16x` 扩展：
+   - position: `3->48`
+   - scale: `3->48`
+   - rotation: `4->64`
+   - opacity: `1->16`
+   - color: `3->48`
+   - SH: `12->192`
+5. 当前 scene/object 的 color 与 SH 数据契约不清晰；论文要求 scene 不建模 view-dependent appearance，object 使用一阶 SH。
+6. 当前 decoder heads 是 `MinkowskiConvolution(1x1)`，不是论文 Appendix C 的“两层 64-channel Residual MLP + final Linear”。
+7. 当前训练脚本中位置重建使用了 `pred_scales[:, :3]` 作为 offset hack，需要改为独立 offset head。
+8. 当前 occupancy loss target 全部置 1，尚未按各尺度真实 occupancy 坐标构造 BCE target。
+9. 当前 camera sampling 是随机采样，尚未实现 8x 候选可见性评分。
+10. 当前 RGB/perceptual loss 是 full-image loss，尚未按 chunk/depth mask 限制监督区域。
+11. 当前 `pyproject.toml` 中没有 AutoEncoder 必需依赖声明；仓库也没有 `requirements.txt`。
+12. 当前未看到 AutoEncoder 相关单元测试或 smoke test。
+
+### 2.3 当前进度判断
+
+新 pull 后，AutoEncoder 部分处于“原型骨架已合入，但论文级复现尚未完成”的状态。
+
+建议进度估计：
+
+- 文件与入口骨架：已完成约 70%
+- 论文超参录入：已完成约 50%
+- Gaussian feature contract：已完成约 25%
+- Sparse CNN 论文一致性：已完成约 35%
+- LFQ 论文一致性：已完成约 30%
+- Loss 与训练闭环：已完成约 25%
+- 可测试性与可复现实验：已完成约 10%
+
+综合判断：AutoEncoder 复现约 30%-35%。下一阶段重点不是继续堆新文件，而是把现有骨架修正成论文一致、可运行、可测试的实现。
+
+---
+
+## 3. 最终待办任务规划
+
+以下是确认后要执行的 AutoEncoder 复现任务。每一步完成后都给出对应 commit 语句。
+
+### Step 0. 环境与依赖落地
+
+目标：
+
+- 创建或更新 `requirements.txt`
+- 在 `dl_env` 中安装 AutoEncoder 必需依赖
+- 明确 Windows/conda 下 MinkowskiEngine 与 diff-gaussian-rasterization 的安装状态
+
+待办：
+
+1. 检查 `dl_env` 中是否已有：
+   - `torch`
+   - `torchvision`
+   - `MinkowskiEngine`
+   - `diff_gaussian_rasterization`
+   - `plyfile`
+   - `opencv-python`
+   - `imageio`
+2. 将缺失依赖写入 `requirements.txt`。
+3. 执行安装。
+4. 运行 import smoke test。
+
+验收：
+
+```bash
+conda activate dl_env
+python - <<'PY'
+import torch
+import torchvision
+import MinkowskiEngine
+print(torch.__version__)
+PY
+```
+
+Commit:
+
+```bash
+git add requirements.txt docs/AutoEncoder.md
+git commit -m "chore: add autoencoder runtime dependencies"
+```
+
+执行结果（2026-06-05）：
+
+1. `dl_env` 已安装：
+   - `torch`
+   - `torchvision`
+   - `ninja`
+   - `plyfile`
+   - `opencv-python`
+   - `imageio`
+2. `MinkowskiEngine==0.5.4` 安装失败：
+   - `pip install -r requirements.txt` 首次失败原因：build isolation 中找不到 `torch`
+   - `pip install --no-build-isolation MinkowskiEngine` 失败原因：包元数据阶段明确报错 `Windows is currently not supported`
+3. `diff_gaussian_rasterization` 安装失败：
+   - PyPI 无 `diff-gaussian-rasterization` 包
+   - 官方 GraphDECO git 源码包首次失败原因：build isolation 中找不到 `torch`
+   - `--no-build-isolation` 后失败原因：当前 `dl_env` 为 CPU 版 torch，且 `CUDA_HOME` 未设置
+4. 当前环境结论：
+   - Windows + CPU-only `dl_env` 可以继续实现和测试纯 PyTorch 的 Gaussian feature contract、LFQ、head shape、serializer 对接
+   - 依赖 `MinkowskiEngine` 的 sparse CNN forward 与依赖 CUDA rasterizer 的 re-rendering loss 需要 Linux/WSL2 或 CUDA 编译环境
+
+### Step 1. 统一 Gaussian 数据契约与特征表示
+
+目标：
+
+- 明确 scene/object 输入字段、shape、activation、normalization
+- 去掉训练脚本里的隐式字段猜测
+
+待办：
+
+1. 在 `nanochat/gaussian_grid.py` 中定义清晰的数据契约辅助函数。
+2. Scene 支持：
+   - `xyz: (N,3)`
+   - `scale: (N,3)`
+   - `rotation/quaternion: (N,4)`
+   - `opacity: (N,1)`
+   - `color: (N,3)`
+3. Object 额外支持：
+   - first-order SH: `(N,12)`
+4. 实现 feature transform：
+   - scale: softplus inverse/forward 路径清晰
+   - opacity: logit clamp `[-10,10]`
+   - color: clamp `[0,1]`
+   - quaternion: normalize
+   - offset: relative voxel center, unbounded
+5. 增加最小单元测试。
+
+验收：
+
+- scene/object mock Gaussian 能被标准化、打包、反打包。
+- quaternion norm 接近 1。
+- opacity/logit/color 范围符合约束。
+
+Commit:
+
+```bash
+git add nanochat/gaussian_grid.py tests
+git commit -m "feat: define gaussian autoencoder feature contract"
+```
+
+### Step 2. 修正 Gaussian voxelization 与 encoder heads
+
+目标：
+
+- 让 `project_gaussians_to_grid` 与论文 Section 3.1 / Appendix C 对齐。
+
+待办：
+
+1. 将 `GaussianEncodingHeads(hidden_dim=32)` 改为按属性维度 `16x` 扩展。
+2. 实现 Residual MLP block，保持各属性 embedding 维度。
+3. Scene encoder concat 维度：
+   - offset 48
+   - scale 48
+   - rotation 64
+   - opacity 16
+   - color 48
+   - total 224
+4. Object encoder concat 维度：
+   - scene 224
+   - SH 192
+   - total 416
+5. 保留每 voxel 随机子采样和 mean-pooling。
+6. 输出 MinkowskiEngine 需要的 `(batch,x,y,z)` coords helper。
+
+验收：
+
+- scene mock 输入输出 feature dim 为 224。
+- object mock 输入输出 feature dim 为 416。
+- 多 Gaussian 同 voxel 时子采样数量受 `max_gaussians_per_voxel` 控制。
+
+Commit:
+
+```bash
+git add nanochat/gaussian_grid.py tests
+git commit -m "feat: implement paper-aligned gaussian voxel encoder heads"
+```
+
+### Step 3. 修正 Sparse CNN AutoEncoder 主干
+
+目标：
+
+- 将当前 sparse CNN 骨架改为论文复现主路径。
+
+待办：
+
+1. 将 scene encoder 通道改为：
+   - input 224
+   - stem 128
+   - down1 256
+   - down2 512
+   - down3 512
+   - bottleneck 512
+   - latent projection 4
+2. 将 object encoder 支持为：
+   - input 416
+   - 2 个 downsampling stages
+   - latent projection 4
+3. Decoder 对称支持 scene 3-stage / object 2-stage。
+4. UpBlock 保留 occupancy head。
+5. Decoder final feature dim 固定为 128，供 Gaussian decoder heads 使用。
+6. 删除 `codebook_dim` 直接作为 latent channel 的做法。
+
+验收：
+
+- `latent_sparse.F.shape[-1] == 4`
+- scene 输入 0.025m 经过 3 次 stride-2 后 latent voxel size 为 0.20m。
+- object 模式只经过 2 次 downsample。
+
+Commit:
+
+```bash
+git add nanochat/sparse_autoencoder.py tests
+git commit -m "feat: align sparse autoencoder backbone with gsgpt"
+```
+
+### Step 4. 重构 LFQ：4-channel latent + 4096 token
+
+目标：
+
+- 将 LFQ 从当前“12 维 latent”改为“4-channel latent 与 4096 token 解耦”。
+
+待办：
+
+1. `LFQ(latent_channels=4, codebook_size=4096)`。
+2. 计算 `num_bits = log2(codebook_size) = 12`。
+3. 默认工程推断实现：
+   - `bit_logits = Linear(4,12)(z)`
+   - `bits = sign(bit_logits)` with STE
+   - `indices = binary_to_decimal(bits)`
+   - `z_q = Linear(12,4)(bits)` 或等价可学习投影
+4. 实现 `indices_to_bits(...)` 与 `indices_to_latents(...)`。
+5. 实现 LFQ entropy/codebook usage loss。
+6. 在注释中标明 bit projection 是 inferred implementation。
+
+验收：
+
+- index 范围为 `[0,4095]`。
+- `indices_to_latents(indices).shape[-1] == 4`。
+- STE backward 可通过单元测试。
+- entropy loss 在单一 token 使用时更高，在均匀 token 使用时更低。
+
+Commit:
+
+```bash
+git add nanochat/autoencoder.py tests
+git commit -m "feat: implement lookup-free quantization for gaussian latents"
+```
+
+### Step 5. 实现论文一致的 Gaussian decoder heads
+
+目标：
+
+- 替换当前 `MinkowskiConvolution(1x1)` 简化 heads。
+
+待办：
+
+1. 对 decoded sparse feature `128` 维建立独立 MLP heads。
+2. 每个 head：
+   - ResidualMLP 64
+   - ResidualMLP 64
+   - Linear output
+3. Heads:
+   - offset `(3)`
+   - scale `(3)` + softplus
+   - rotation/quaternion `(4)` + normalize
+   - opacity `(1)` + sigmoid/logit path 明确
+   - color `(3)` for scene
+   - SH `(12)` optional for object
+4. 初始化 final projection：
+   - zero weights
+   - reasonable constant biases
+5. 训练脚本中位置重建改为 voxel center + offset，移除 `pred_scales[:, :3]` hack。
+
+验收：
+
+- forward 输出字段完整。
+- position/scale/rotation/opacity/color/SH shape 正确。
+- quaternion norm 接近 1。
+
+Commit:
+
+```bash
+git add nanochat/sparse_autoencoder.py scripts/gsgpt_train_autoencoder.py tests
+git commit -m "feat: add gaussian decoder heads for autoencoder reconstruction"
+```
+
+### Step 6. 修正 occupancy supervision 与 pruning 接口
+
+目标：
+
+- 让 decoder upsampling occupancy 与真实 occupancy 对齐，而不是全 1 target。
+
+待办：
+
+1. 从输入 voxel coords 构造各尺度 ground-truth occupancy。
+2. 对每个 upsampling stage 的 predicted coords 匹配 target coords。
+3. BCE target 为真实 occupied/free。
+4. 增加 inference pruning threshold 参数。
+5. 训练阶段默认不硬 prune，推理阶段启用 prune。
+
+验收：
+
+- 三个尺度都有 occupancy loss。
+- 存在正负样本，不再全 1。
+- mock sparse coords 下 occupancy target 可复现。
+
+Commit:
+
+```bash
+git add nanochat/sparse_autoencoder.py scripts/gsgpt_train_autoencoder.py tests
+git commit -m "feat: supervise decoder occupancy across sparse scales"
+```
+
+### Step 7. 补全 re-rendering loss 与 camera/chunk masking
+
+目标：
+
+- 使训练监督与论文 Section 4.2 / Appendix C 对齐。
+
+待办：
+
+1. 保留 `lambda_rgb/lambda_perc/lambda_occ/lambda_lfq` 配置。
+2. 实现 scene 12 views、object 4 views 的配置切换。
+3. 实现 8x candidate camera sampling。
+4. 3D-FRONT：基于 depth map 与 chunk boundary 生成 mask。
+5. ASE：基于 projected chunk bounding box coverage 采样。
+6. RGB/perceptual loss 只聚合有效 chunk mask 区域。
+7. 保留无 depth 数据时的 fallback，并在日志中明确提示。
+
+验收：
+
+- 随机采样路径被可见性评分替换。
+- full-image loss TODO 被移除。
+- 缺少 depth map 时能 fallback，不静默伪装为论文完整路径。
+
+Commit:
+
+```bash
+git add scripts/gsgpt_train_autoencoder.py tests
+git commit -m "feat: add chunk-aware rendering losses for autoencoder training"
+```
+
+### Step 8. 训练入口整理与 smoke tests
+
+目标：
+
+- 让 AutoEncoder 可以在最小数据上跑通一小步。
+
+待办：
+
+1. 增加 `--mode scene|object`。
+2. 增加 `--smoke-test` 或测试 fixture。
+3. 检查 `device_batch_size` 与 `total_batch_size`。
+4. 统一 checkpoint 字段：
+   - model
+   - encoding heads
+   - optimizer
+   - config
+   - step
+5. 增加无真实数据时的 mock forward 测试，不触发长训练。
+6. 增加 README 或文档中的运行命令。
+
+验收：
+
+```bash
+conda activate dl_env
+python -m scripts.gsgpt_train_autoencoder --data-root <mini_data> --num-iterations 1 --device-type cuda
+pytest tests -q
+```
+
+Commit:
+
+```bash
+git add scripts/gsgpt_train_autoencoder.py docs/AutoEncoder.md tests
+git commit -m "test: add autoencoder smoke training coverage"
+```
+
+### Step 9. 导出 latent grid tokens 给 GPT 阶段
+
+目标：
+
+- AutoEncoder 输出可直接供 `nanochat/serialization.py` 使用。
+
+待办：
+
+1. 添加 encode-only 脚本或训练脚本参数：
+   - Gaussian scene/object -> sparse latent coords + LFQ indices
+2. 输出字段：
+   - latent coords
+   - token indices
+   - chunk origin
+   - voxel size
+   - mode scene/object
+3. 对接 `GridSerializer.encode(...)`。
+4. 保存为可复用 `.pt` 或 `.npz`。
+
+验收：
+
+- 一个 mock/mini scene 可导出 latent token 文件。
+- `GridSerializer` 可读入 coords/indices 并生成 interleaved sequence。
+
+Commit:
+
+```bash
+git add scripts nanochat docs/AutoEncoder.md tests
+git commit -m "feat: export autoencoder latent grids for gpt training"
+```
+
+---
+
+## 4. 推荐执行顺序
+
+推荐先做 Step 0 到 Step 4，因为这些决定 AutoEncoder 的核心结构。如果这部分没有对齐，后面的 loss、训练和导出都会建立在错误 latent contract 上。
+
+最小可确认里程碑：
+
+1. Step 0：依赖可 import。
+2. Step 1-2：Gaussian feature grid 输出 shape 正确。
+3. Step 3-4：Sparse CNN + LFQ 输出 `4-channel latent` 和 `0..4095` token。
+4. Step 5-6：decoder 输出 Gaussian 属性并有 occupancy BCE。
+5. Step 7-8：一小步训练可跑通。
+6. Step 9：latent token 可导出给 GPT。
+
+---
+
+## 5. 当前确认点
+
+请确认以下默认选择后再开始代码实现：
+
+1. LFQ 默认采用 `4 -> 12 bits -> 4` 的可学习投影映射，作为论文未公开 bit allocation 的工程推断。
+2. Scene 先作为第一目标实现；object/SH 作为同一套接口的配置分支保留。
+3. 先做最小可运行闭环，再补完整 camera visibility / depth mask。
+4. 依赖安装直接在 `dl_env` 中执行，无法通过常规 pip/conda 安装的包会记录安装命令和失败原因。
