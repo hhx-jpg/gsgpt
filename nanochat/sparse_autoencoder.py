@@ -38,6 +38,60 @@ def require_minkowski():
     return ME
 
 
+def _coord_keys(coords: torch.Tensor) -> set[tuple[int, ...]]:
+    coords = coords.detach().long().cpu()
+    return {tuple(row.tolist()) for row in coords}
+
+
+def downsample_occupancy_coords(coords: torch.Tensor, factor: int) -> torch.Tensor:
+    """Downsample integer sparse coordinates by floor-dividing spatial dims."""
+    if factor < 1:
+        raise ValueError(f"factor must be >= 1, got {factor}")
+    if coords.ndim != 2 or coords.shape[-1] not in {3, 4}:
+        raise ValueError(f"coords must have shape (N, 3) or (N, 4), got {tuple(coords.shape)}")
+    coords = coords.long()
+    out = coords.clone()
+    spatial_start = 1 if coords.shape[-1] == 4 else 0
+    out[:, spatial_start:] = torch.div(out[:, spatial_start:], factor, rounding_mode="floor")
+    return torch.unique(out, dim=0)
+
+
+def occupancy_targets_for_coords(pred_coords: torch.Tensor, gt_coords: torch.Tensor) -> torch.Tensor:
+    """Return 1 for predicted coordinates that exist in gt_coords, else 0."""
+    if pred_coords.ndim != 2 or gt_coords.ndim != 2:
+        raise ValueError("pred_coords and gt_coords must be 2D tensors")
+    if pred_coords.shape[-1] != gt_coords.shape[-1]:
+        raise ValueError(f"coordinate dims differ: {pred_coords.shape[-1]} vs {gt_coords.shape[-1]}")
+    gt_keys = _coord_keys(gt_coords)
+    values = [1.0 if tuple(row.tolist()) in gt_keys else 0.0 for row in pred_coords.detach().long().cpu()]
+    return torch.tensor(values, device=pred_coords.device, dtype=torch.float32).unsqueeze(-1)
+
+
+def occupancy_loss_for_logits(occ_logits, input_coords: torch.Tensor, *, downsample_stages: int) -> torch.Tensor:
+    """
+    Build multi-scale occupancy targets from input coords and compute BCE loss.
+
+    occ_logits are ordered decoder-coarse to decoder-fine. For a scene with 3
+    downsample stages, the predicted occupancy scales correspond to factors
+    4, 2, 1 relative to the input grid.
+    """
+    if not occ_logits:
+        return torch.zeros((), device=input_coords.device)
+    losses = []
+    for stage_idx, occ in enumerate(occ_logits):
+        remaining_downsample = downsample_stages - stage_idx - 1
+        factor = 2 ** remaining_downsample
+        gt_coords = downsample_occupancy_coords(input_coords, factor)
+        target = occupancy_targets_for_coords(occ.C, gt_coords).to(dtype=occ.F.dtype)
+        losses.append(F.binary_cross_entropy_with_logits(occ.F, target))
+    return torch.stack(losses).mean()
+
+
+def occupancy_prune_mask(logits: torch.Tensor, threshold: float = 0.5) -> torch.Tensor:
+    """Boolean inference mask for occupancy pruning."""
+    return torch.sigmoid(logits) > threshold
+
+
 @dataclass(frozen=True)
 class AutoencoderConfig:
     mode: Mode
@@ -325,7 +379,7 @@ class Sparse3DAutoencoder(nn.Module):
             prev = out_ch
         self.decoder_blocks = nn.ModuleList(decoder_blocks)
 
-        self.dec_final = nn.Sequential(
+        self.feature_refiner = nn.Sequential(
             ResBlock(prev, cfg.decoded_feature_dim, dimension),
             ResBlock(cfg.decoded_feature_dim, cfg.decoded_feature_dim, dimension),
         )
@@ -355,7 +409,7 @@ class Sparse3DAutoencoder(nn.Module):
         for block in self.decoder_blocks:
             x, occ = block(x)
             occ_logits.append(occ)
-        decoded = self.dec_final(x)
+        decoded = self.feature_refiner(x)
         return decoded, occ_logits
 
     def forward(self, sparse_tensor):

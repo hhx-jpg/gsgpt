@@ -129,9 +129,8 @@
 
 这些内容不再作为“新建任务”，但必须作为待办修正：
 
-1. 当前 occupancy loss target 全部置 1，尚未按各尺度真实 occupancy 坐标构造 BCE target。
-2. 当前 camera sampling 是随机采样，尚未实现 8x 候选可见性评分。
-3. 当前 RGB/perceptual loss 是 full-image loss，尚未按 chunk/depth mask 限制监督区域。
+1. 当前 camera sampling 是随机采样，尚未实现 8x 候选可见性评分。
+2. 当前 RGB/perceptual loss 是 full-image loss，尚未按 chunk/depth mask 限制监督区域。
 
 ### 2.3 当前进度判断
 
@@ -575,9 +574,30 @@ conda run -n dl_env python -m pytest tests/test_lfq.py tests/test_gaussian_grid.
 Commit:
 
 ```bash
-git add nanochat/sparse_autoencoder.py scripts/gsgpt_train_autoencoder.py tests
+git add nanochat/sparse_autoencoder.py scripts/gsgpt_train_autoencoder.py tests docs/AutoEncoder.md
 git commit -m "feat: supervise decoder occupancy across sparse scales"
 ```
+
+执行结果（2026-06-05）：
+
+1. 已将 `Sparse3DAutoencoder.dec_final` 重命名为 `feature_refiner`，更准确表达其“最终 decoded feature refinement”的职责。
+2. 已在 `nanochat/sparse_autoencoder.py` 中新增 occupancy helper：
+   - `downsample_occupancy_coords(...)`
+   - `occupancy_targets_for_coords(...)`
+   - `occupancy_loss_for_logits(...)`
+   - `occupancy_prune_mask(...)`
+3. `occupancy_loss_for_logits(...)` 会根据 `downsample_stages` 为 decoder coarse-to-fine occupancy logits 构造多尺度 target：
+   - scene 3 stages: factor `4 -> 2 -> 1`
+   - object 2 stages: factor `2 -> 1`
+4. 已同步 `scripts/gsgpt_train_autoencoder.py`，移除全 1 target，改为基于输入 sparse coords 的真实 occupied/free BCE target。
+5. 已新增 inference pruning mask helper，训练阶段不硬 prune。
+6. 已扩展本地单元测试：
+
+```bash
+conda run -n dl_env python -m pytest tests/test_lfq.py tests/test_gaussian_grid.py tests/test_sparse_autoencoder_config.py -q
+```
+
+结果：`22 passed`。
 
 ### Step 7. 补全 re-rendering loss 与 camera/chunk masking
 

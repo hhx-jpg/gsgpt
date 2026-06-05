@@ -21,7 +21,7 @@ import torch.nn.functional as F
 import torchvision
 
 from nanochat.gaussian_grid import project_gaussians_to_grid, GaussianEncodingHeads, make_minkowski_coords
-from nanochat.sparse_autoencoder import Sparse3DAutoencoder
+from nanochat.sparse_autoencoder import Sparse3DAutoencoder, occupancy_loss_for_logits
 
 try:
     import MinkowskiEngine as ME
@@ -473,14 +473,11 @@ def train(args):
             loss_perc = loss_perc / num_needed
 
             # --- Occupancy loss (BCE) ---
-            loss_occ = 0.0
-            for occ_logit in occ_logits:
-                occ_pred = occ_logit.F  # (M_up, 1) logits
-                # Target: all voxels present in the decoded grid are "occupied"
-                occ_target = torch.ones_like(occ_pred)
-                loss_occ += F.binary_cross_entropy_with_logits(occ_pred, occ_target)
-
-            loss_occ = loss_occ / len(occ_logits)
+            loss_occ = occupancy_loss_for_logits(
+                occ_logits,
+                me_coords,
+                downsample_stages=model.config.downsample_stages,
+            )
 
             # --- LFQ entropy loss (GSGPT Eq. 1) ---
             # LFQ returns a normalized codebook usage loss; Eq. 1 wraps it with
