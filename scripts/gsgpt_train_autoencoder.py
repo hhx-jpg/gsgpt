@@ -487,13 +487,9 @@ def train(args):
             loss_occ = loss_occ / len(occ_logits)
 
             # --- LFQ entropy loss (GSGPT Eq. 1) ---
-            # Encourages uniform codebook usage
-            # L_LFQ from the LFQ module: we approximate with entropy of the code usage
-            unique_counts = torch.bincount(indices, minlength=CODEBOOK_SIZE).float()
-            probs = unique_counts / unique_counts.sum()
-            entropy = -(probs * torch.log(probs + 1e-10)).sum()
-            max_entropy = math.log(CODEBOOK_SIZE)
-            loss_lfq = F.softplus(max_entropy - entropy + 5)  # offset softplus per paper
+            # LFQ returns a normalized codebook usage loss; Eq. 1 wraps it with
+            # an offset softplus to keep the term positive.
+            loss_lfq = F.softplus(model.lfq.codebook_usage_loss(indices) + 5)
 
             # --- Combined loss (GSGPT Eq. 1) ---
             loss = (

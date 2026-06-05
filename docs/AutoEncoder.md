@@ -129,12 +129,11 @@
 
 这些内容不再作为“新建任务”，但必须作为待办修正：
 
-1. 当前 LFQ 仍保留旧接口内部的 `codebook_dim=12` bit 输出；Step 3 已添加临时 `12->4` 回投影，Step 4 需要正式重构为 `4 -> 12 bits -> 4`。
-2. 当前 decoder heads 是 `MinkowskiConvolution(1x1)`，不是论文 Appendix C 的“两层 64-channel Residual MLP + final Linear”。
-3. 当前训练脚本中位置重建使用了 `pred_scales[:, :3]` 作为 offset hack，需要改为独立 offset head。
-4. 当前 occupancy loss target 全部置 1，尚未按各尺度真实 occupancy 坐标构造 BCE target。
-5. 当前 camera sampling 是随机采样，尚未实现 8x 候选可见性评分。
-6. 当前 RGB/perceptual loss 是 full-image loss，尚未按 chunk/depth mask 限制监督区域。
+1. 当前 decoder heads 是 `MinkowskiConvolution(1x1)`，不是论文 Appendix C 的“两层 64-channel Residual MLP + final Linear”。
+2. 当前训练脚本中位置重建使用了 `pred_scales[:, :3]` 作为 offset hack，需要改为独立 offset head。
+3. 当前 occupancy loss target 全部置 1，尚未按各尺度真实 occupancy 坐标构造 BCE target。
+4. 当前 camera sampling 是随机采样，尚未实现 8x 候选可见性评分。
+5. 当前 RGB/perceptual loss 是 full-image loss，尚未按 chunk/depth mask 限制监督区域。
 
 ### 2.3 当前进度判断
 
@@ -407,7 +406,7 @@ git commit -m "feat: align sparse autoencoder backbone with gsgpt"
    - downsample stages `2`
 4. 已删除 `base_channels=32` 通道路径。
 5. 已删除 `codebook_dim` 直接作为 sparse latent channel 的做法；当前 sparse latent channel 为 `4`。
-6. 由于 LFQ 正式重构属于 Step 4，当前 Step 3 里临时保留旧 LFQ bit 输出，并通过 `lfq_to_latent` 回投影到 `4` 维供 decoder 使用。
+6. Step 4 已正式重构 LFQ，Step 3 中的临时 `lfq_to_latent` 回投影已移除。
 7. 已同步 `scripts/gsgpt_train_autoencoder.py`：
    - `Sparse3DAutoencoder(mode="scene")`
    - CUDA extension 依赖改为训练开始时检查，本地 import 不再直接失败
@@ -448,9 +447,34 @@ conda run -n dl_env python -m pytest tests/test_gaussian_grid.py tests/test_spar
 Commit:
 
 ```bash
-git add nanochat/autoencoder.py tests
+git add nanochat/autoencoder.py nanochat/sparse_autoencoder.py scripts/gsgpt_train_autoencoder.py tests docs/AutoEncoder.md
 git commit -m "feat: implement lookup-free quantization for gaussian latents"
 ```
+
+执行结果（2026-06-05）：
+
+1. 已重构 `nanochat/autoencoder.py` 中的 `LFQ`：
+   - `LFQ(latent_channels=4, codebook_size=4096)`
+   - `num_bits=12`
+   - `to_bits: Linear(4,12)`
+   - sign/STE 离散
+   - `bits_to_indices(...)`
+   - `from_bits: Linear(12,4)`
+2. 已实现：
+   - `indices_to_bits(...)`
+   - `indices_to_latents(...)`
+   - `codebook_usage_loss(...)`
+   - `entropy_loss(...)`
+   - `commitment_loss(...)`
+3. 已移除 `nanochat/sparse_autoencoder.py` 中 Step 3 的临时 `lfq_to_latent`。
+4. 已同步 `scripts/gsgpt_train_autoencoder.py` 的 LFQ loss 计算，改为调用 `model.lfq.codebook_usage_loss(indices)` 后按 Eq. 1 使用 `softplus(loss + 5)`。
+5. 已新增 `tests/test_lfq.py`。
+
+```bash
+conda run -n dl_env python -m pytest tests/test_lfq.py tests/test_gaussian_grid.py tests/test_sparse_autoencoder_config.py -q
+```
+
+结果：`16 passed`。
 
 ### Step 5. 实现论文一致的 Gaussian decoder heads
 

@@ -172,9 +172,8 @@ class Sparse3DAutoencoder(nn.Module):
     Object path:
       416 -> 128 -> 256 -> 512 -> latent 4
 
-    LFQ currently receives 4-channel latents. Until Step 4 moves the inferred
-    4 -> 12 bits -> 4 mapping into LFQ itself, this module projects the current
-    LFQ bit output back to 4 channels for the decoder.
+    LFQ maps 4-channel sparse latents to 4096 token indices and back to
+    4-channel quantized latents.
     """
 
     def __init__(
@@ -220,8 +219,7 @@ class Sparse3DAutoencoder(nn.Module):
             dimension=dimension,
         )
 
-        self.lfq = LFQ(in_channels=cfg.latent_channels, codebook_size=cfg.codebook_size)
-        self.lfq_to_latent = nn.Linear(self.lfq.codebook_dim, cfg.latent_channels)
+        self.lfq = LFQ(latent_channels=cfg.latent_channels, codebook_size=cfg.codebook_size)
 
         self.from_latent = nn.Sequential(
             me.MinkowskiConvolution(cfg.latent_channels, cfg.decoder_stem_channels, kernel_size=3, dimension=dimension),
@@ -258,8 +256,7 @@ class Sparse3DAutoencoder(nn.Module):
 
     def quantize(self, latent_sparse):
         me = require_minkowski()
-        bit_features, indices = self.lfq(latent_sparse.F)
-        quantized_latents = self.lfq_to_latent(bit_features)
+        quantized_latents, indices = self.lfq(latent_sparse.F)
         quantized_sparse = me.SparseTensor(
             features=quantized_latents,
             coordinate_map_key=latent_sparse.coordinate_map_key,
