@@ -19,6 +19,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchvision
+from torchvision.transforms.functional import resize
 
 from nanochat.gaussian_grid import project_gaussians_to_grid, GaussianEncodingHeads, make_minkowski_coords
 from nanochat.sparse_autoencoder import Sparse3DAutoencoder, occupancy_loss_for_logits
@@ -65,6 +66,8 @@ LAMBDA_PERC       = 0.3
 LAMBDA_OCC        = 1.0
 LAMBDA_LFQ        = 0.1
 NUM_RENDER_IMAGES = 12       # images per training step
+CAMERA_CANDIDATE_MULTIPLIER = 8
+MIN_ASE_CHUNK_COVERAGE = 0.4
 
 # --- Optimizer (GSGPT Sec 4.2) ---
 AE_LR             = 1e-4
@@ -187,6 +190,147 @@ def sample_chunk(positions, chunk_voxels, voxel_size, min_occupancy=MIN_OCCUPANC
         (voxel_coords[:, 2] >= best_origin[2]) & (voxel_coords[:, 2] < best_origin[2] + cv_z)
     )
     return best_origin, in_chunk
+
+
+# ==============================================================================
+# Camera sampling and chunk-aware image masks (GSGPT Appendix C)
+# ==============================================================================
+
+def chunk_bounds_world(chunk_origin_voxel, chunk_voxels, voxel_size, device=None):
+    origin = torch.as_tensor(chunk_origin_voxel, dtype=torch.float32, device=device) * voxel_size
+    extent = torch.as_tensor(chunk_voxels, dtype=torch.float32, device=device) * voxel_size
+    return origin, origin + extent
+
+
+def chunk_bbox_corners(bounds_min, bounds_max):
+    xs = torch.stack([bounds_min[0], bounds_max[0]])
+    ys = torch.stack([bounds_min[1], bounds_max[1]])
+    zs = torch.stack([bounds_min[2], bounds_max[2]])
+    corners = torch.stack(torch.meshgrid(xs, ys, zs, indexing="ij"), dim=-1).reshape(-1, 3)
+    return corners
+
+
+def project_points_to_screen(points, camera, h, w):
+    transform = camera.get("full_proj_transform", camera.get("projection_matrix"))
+    if transform is None:
+        return None
+    transform = transform.to(device=points.device, dtype=points.dtype)
+    ones = torch.ones(points.shape[0], 1, device=points.device, dtype=points.dtype)
+    hom = torch.cat([points, ones], dim=-1)
+    clip = hom @ transform
+    valid = clip[:, 3].abs() > 1e-6
+    if not valid.any():
+        return None
+    ndc = clip[valid, :3] / clip[valid, 3:4].clamp_min(1e-6)
+    in_front = ndc[:, 2] >= -1.0
+    if not in_front.any():
+        return None
+    ndc = ndc[in_front]
+    x = (ndc[:, 0] * 0.5 + 0.5) * (w - 1)
+    y = (1.0 - (ndc[:, 1] * 0.5 + 0.5)) * (h - 1)
+    return torch.stack([x, y], dim=-1)
+
+
+def bbox_from_projected_points(points_2d, h, w):
+    if points_2d is None or points_2d.numel() == 0:
+        return None
+    x0 = points_2d[:, 0].min().clamp(0, w - 1)
+    x1 = points_2d[:, 0].max().clamp(0, w - 1)
+    y0 = points_2d[:, 1].min().clamp(0, h - 1)
+    y1 = points_2d[:, 1].max().clamp(0, h - 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return int(x0.floor().item()), int(y0.floor().item()), int(x1.ceil().item()), int(y1.ceil().item())
+
+
+def bbox_area_score(bbox, h, w):
+    if bbox is None:
+        return 0.0
+    x0, y0, x1, y1 = bbox
+    return max(0.0, (x1 - x0 + 1) * (y1 - y0 + 1) / float(h * w))
+
+
+def bbox_mask(bbox, h, w, device=None):
+    mask = torch.zeros(1, h, w, device=device, dtype=torch.float32)
+    if bbox is None:
+        return mask
+    x0, y0, x1, y1 = bbox
+    mask[:, y0:y1 + 1, x0:x1 + 1] = 1.0
+    return mask
+
+
+def depth_chunk_mask(depth_map, bounds_min, bounds_max, camera, h, w):
+    # Dataset depth conventions vary. Until camera-specific unprojection is
+    # wired, use the projected bbox and depth validity as a conservative mask.
+    bbox = projected_chunk_bbox(bounds_min, bounds_max, camera, h, w)
+    if bbox is None:
+        return None
+    mask = bbox_mask(bbox, h, w, device=depth_map.device)
+    if depth_map.ndim == 2:
+        depth_valid = depth_map.unsqueeze(0) > 0
+    else:
+        depth_valid = depth_map[:1] > 0
+    if depth_valid.shape[-2:] != (h, w):
+        depth_valid = resize(depth_valid.float(), [h, w]) > 0.5
+    return mask * depth_valid.to(dtype=mask.dtype)
+
+
+def projected_chunk_bbox(bounds_min, bounds_max, camera, h, w):
+    corners = chunk_bbox_corners(bounds_min, bounds_max)
+    points_2d = project_points_to_screen(corners, camera, h, w)
+    return bbox_from_projected_points(points_2d, h, w)
+
+
+def score_camera_for_chunk(camera, bounds_min, bounds_max, h, w, min_coverage=0.0):
+    bbox = projected_chunk_bbox(bounds_min, bounds_max, camera, h, w)
+    score = bbox_area_score(bbox, h, w)
+    if score < min_coverage:
+        score = 0.0
+    return score, bbox
+
+
+def sample_cameras_for_chunk(cameras, bounds_min, bounds_max, h, w, num_images, candidate_multiplier=8):
+    if len(cameras) == 0 or num_images <= 0:
+        return [], [], "none"
+
+    candidate_count = min(len(cameras), max(num_images, num_images * candidate_multiplier))
+    candidate_indices = random.sample(range(len(cameras)), candidate_count)
+    scored = []
+    for idx in candidate_indices:
+        score, bbox = score_camera_for_chunk(cameras[idx], bounds_min, bounds_max, h, w)
+        scored.append((idx, score, bbox))
+
+    positive = [item for item in scored if item[1] > 0]
+    if not positive:
+        chosen = scored[:num_images]
+        return [x[0] for x in chosen], [x[2] for x in chosen], "fallback_unscored"
+
+    weights = torch.tensor([x[1] for x in positive], dtype=torch.float32)
+    sample_count = min(num_images, len(positive))
+    sampled = torch.multinomial(weights, sample_count, replacement=False).tolist()
+    chosen = [positive[i] for i in sampled]
+    return [x[0] for x in chosen], [x[2] for x in chosen], "projected_bbox"
+
+
+def chunk_mask_for_camera(cam_raw, bbox, bounds_min, bounds_max, h, w, device):
+    depth = cam_raw.get("depth", cam_raw.get("depth_map", None))
+    if depth is not None:
+        depth = depth.to(device)
+        mask = depth_chunk_mask(depth, bounds_min.to(device), bounds_max.to(device), cam_raw, h, w)
+        if mask is not None and mask.sum() > 0:
+            return mask.to(device), "depth"
+    mask = bbox_mask(bbox, h, w, device=device)
+    if mask.sum() > 0:
+        return mask, "projected_bbox"
+    return torch.ones(1, h, w, device=device), "full_image_fallback"
+
+
+def masked_l1_loss(pred, target, mask):
+    mask = mask.to(device=pred.device, dtype=pred.dtype)
+    if mask.shape[-2:] != pred.shape[-2:]:
+        mask = resize(mask, list(pred.shape[-2:]))
+    denom = mask.sum().clamp_min(1.0) * pred.shape[0]
+    return (pred - target).abs().mul(mask).sum() / denom
 
 
 # ==============================================================================
@@ -372,6 +516,7 @@ def train(args):
     start_time = time.time()
     step = 0
     scene_idx = 0
+    mask_fallback_modes_seen = set()
 
     while step < total_steps:
         optimizer.zero_grad()
@@ -436,17 +581,23 @@ def train(args):
             pred_colors = pred["color"]
 
             # --- Camera sampling (GSGPT Appendix C) ---
-            # Score cameras by visible chunk area, sample proportionally
-            num_available = min(len(cameras), 48)  # sample from up to 48 cameras
-            num_needed = min(NUM_RENDER_IMAGES, num_available)
-            # Simple heuristic: pick random cameras (replace with chunk-visibility scoring)
-            cam_indices = random.sample(range(num_available), num_needed)
+            bounds_min, bounds_max = chunk_bounds_world(chunk_origin, CHUNK_VOXELS, VOXEL_SIZE, device=device)
+            num_needed = min(NUM_RENDER_IMAGES, len(cameras))
+            cam_indices, cam_bboxes, camera_sampling_mode = sample_cameras_for_chunk(
+                cameras,
+                bounds_min.detach().cpu(),
+                bounds_max.detach().cpu(),
+                RENDER_H,
+                RENDER_W,
+                num_needed,
+                candidate_multiplier=CAMERA_CANDIDATE_MULTIPLIER,
+            )
 
             # --- Render & compute RGB + perceptual losses ---
             loss_rgb = 0.0
             loss_perc = 0.0
 
-            for ci in cam_indices:
+            for ci, chunk_bbox in zip(cam_indices, cam_bboxes):
                 cam_raw = cameras[ci]
                 cam_dict = build_camera_dict(cam_raw)
 
@@ -462,11 +613,23 @@ def train(args):
                 )
                 pred_img = pred_img.clamp(0, 1)
 
-                # TODO: mask rendered/GT images to chunk region using depth maps
-                # For now: full-image loss
-                loss_rgb += F.l1_loss(pred_img, gt_img)
+                chunk_mask_img, mask_mode = chunk_mask_for_camera(
+                    cam_raw,
+                    chunk_bbox,
+                    bounds_min,
+                    bounds_max,
+                    pred_img.shape[-2],
+                    pred_img.shape[-1],
+                    device,
+                )
+                if mask_mode not in mask_fallback_modes_seen and mask_mode != "depth":
+                    print(f"  chunk mask fallback: {mask_mode} (camera_sampling={camera_sampling_mode})")
+                    mask_fallback_modes_seen.add(mask_mode)
+
+                loss_rgb += masked_l1_loss(pred_img, gt_img, chunk_mask_img)
                 loss_perc += perceptual_loss_fn(
-                    pred_img.unsqueeze(0), gt_img.unsqueeze(0)
+                    (pred_img * chunk_mask_img).unsqueeze(0),
+                    (gt_img * chunk_mask_img).unsqueeze(0),
                 )
 
             loss_rgb = loss_rgb / num_needed

@@ -129,8 +129,7 @@
 
 这些内容不再作为“新建任务”，但必须作为待办修正：
 
-1. 当前 camera sampling 是随机采样，尚未实现 8x 候选可见性评分。
-2. 当前 RGB/perceptual loss 是 full-image loss，尚未按 chunk/depth mask 限制监督区域。
+1. 3D-FRONT depth mask 当前采用 projected bbox + depth-valid 的保守实现，尚未接入数据集专用 unprojection 精确边界。
 
 ### 2.3 当前进度判断
 
@@ -624,9 +623,40 @@ conda run -n dl_env python -m pytest tests/test_lfq.py tests/test_gaussian_grid.
 Commit:
 
 ```bash
-git add scripts/gsgpt_train_autoencoder.py tests
+git add scripts/gsgpt_train_autoencoder.py tests/test_gsgpt_train_autoencoder_helpers.py docs/AutoEncoder.md
 git commit -m "feat: add chunk-aware rendering losses for autoencoder training"
 ```
+
+执行结果（2026-06-05）：
+
+1. 已在 `scripts/gsgpt_train_autoencoder.py` 中新增 chunk-aware rendering helper：
+   - `chunk_bounds_world(...)`
+   - `chunk_bbox_corners(...)`
+   - `project_points_to_screen(...)`
+   - `projected_chunk_bbox(...)`
+   - `score_camera_for_chunk(...)`
+   - `sample_cameras_for_chunk(...)`
+   - `chunk_mask_for_camera(...)`
+   - `masked_l1_loss(...)`
+2. Camera sampling 已改为 Appendix C 风格：
+   - 每 step 先采样 `8x` 候选相机
+   - 用 projected chunk bbox coverage 评分
+   - 按可见性分数比例采样最终 views
+3. Re-rendering loss 已从 full-image loss 改为 chunk mask loss：
+   - RGB 使用 `masked_l1_loss(...)`
+   - perceptual loss 输入使用 chunk mask 后的 pred/gt image
+4. 3D-FRONT depth mask 当前采用 projected bbox + depth-valid 的保守实现；若数据集提供 depth map，会优先走 `depth` mask。
+5. 无 depth 或相机几何不足时会明确 fallback：
+   - `projected_bbox`
+   - `full_image_fallback`
+   - `fallback_unscored`
+6. 已新增本地 helper 测试 `tests/test_gsgpt_train_autoencoder_helpers.py`。
+
+```bash
+conda run -n dl_env python -m pytest tests/test_lfq.py tests/test_gaussian_grid.py tests/test_sparse_autoencoder_config.py tests/test_gsgpt_train_autoencoder_helpers.py -q
+```
+
+结果：`26 passed`。
 
 ### Step 8. 训练入口整理与 smoke tests
 
