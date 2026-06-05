@@ -693,6 +693,31 @@ git add scripts/gsgpt_train_autoencoder.py docs/AutoEncoder.md tests
 git commit -m "test: add autoencoder smoke training coverage"
 ```
 
+执行结果（2026-06-05）：
+
+1. 已新增 CLI 参数：
+   - `--mode scene|object`
+   - `--smoke-test`
+   - `--export-latents`
+   - `--checkpoint`
+2. 已新增 `mode_settings(...)`：
+   - scene: 12 views, batch 8, `lambda_rgb=7.5`, `lambda_perc=0.3`
+   - object: 4 views, batch 24, `lambda_rgb=12.5`, `lambda_perc=0.1`
+3. 已新增 `validate_batch_sizes(...)`，确保 `total_batch_size` 可被 `device_batch_size` 整除。
+4. 已新增 `checkpoint_payload(...)`，统一 checkpoint 字段：
+   - `step`
+   - `model`
+   - `encoding_heads`
+   - `optimizer`
+   - `config`
+5. 已新增本地 CPU-safe smoke path：
+
+```bash
+conda run -n dl_env python -m scripts.gsgpt_train_autoencoder --smoke-test --mode scene
+```
+
+结果会打印 serializer/token shape，不触发 CUDA extension。
+
 ### Step 9. 导出 latent grid tokens 给 GPT 阶段
 
 目标：
@@ -723,6 +748,41 @@ Commit:
 git add scripts nanochat docs/AutoEncoder.md tests
 git commit -m "feat: export autoencoder latent grids for gpt training"
 ```
+
+执行结果（2026-06-05）：
+
+1. 已在 `scripts/gsgpt_train_autoencoder.py` 中新增：
+   - `build_latent_token_payload(...)`
+   - `export_latents(...)`
+2. `build_latent_token_payload(...)` 已对接 `GridSerializer.encode(...)` 和 `make_interleaved_sequence(...)`。
+3. 导出 payload 包含：
+   - `mode`
+   - `latent_coords`
+   - `indices`
+   - `chunk_origin`
+   - `voxel_size`
+   - `latent_voxel_size`
+   - `chunk_size`
+   - `codebook_size`
+   - `pos_tokens`
+   - `feat_tokens`
+   - `sequence`
+   - `rope_coords`
+   - `loss_mask`
+4. CLI 导出命令：
+
+```bash
+conda run -n dl_env python -m scripts.gsgpt_train_autoencoder --export-latents --mode scene --data-root <data> --checkpoint <ae.pt> --out-dir runs/gsgpt_latents
+```
+
+该路径需要 CUDA 环境和已训练 checkpoint。
+5. 已扩展 `tests/test_gsgpt_train_autoencoder_helpers.py` 覆盖 smoke、checkpoint payload、latent token payload。
+
+```bash
+conda run -n dl_env python -m pytest tests/test_lfq.py tests/test_gaussian_grid.py tests/test_sparse_autoencoder_config.py tests/test_gsgpt_train_autoencoder_helpers.py -q
+```
+
+结果：`30 passed`。
 
 ---
 
