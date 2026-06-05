@@ -129,24 +129,12 @@
 
 这些内容不再作为“新建任务”，但必须作为待办修正：
 
-1. `Sparse3DAutoencoder` 当前使用 `base_channels=32`，实际通道路径是 `32->64->128->256->512`，与手册期望的论文复现主路径 `input->128->256->512->4` 不一致。
-2. 当前 `to_latent` 输出为 `codebook_dim=12`，但论文和现有手册核验结论需要保留 `latent_channels=4` 与 `codebook_size=4096` 的区分。
-3. 当前 LFQ 直接把输入投影到 12 bit，未提供 4-channel quantized latent 回写 decoder 的清晰接口。
-4. 当前 `GaussianEncodingHeads` 未按属性维度 `16x` 扩展：
-   - position: `3->48`
-   - scale: `3->48`
-   - rotation: `4->64`
-   - opacity: `1->16`
-   - color: `3->48`
-   - SH: `12->192`
-5. 当前 scene/object 的 color 与 SH 数据契约不清晰；论文要求 scene 不建模 view-dependent appearance，object 使用一阶 SH。
-6. 当前 decoder heads 是 `MinkowskiConvolution(1x1)`，不是论文 Appendix C 的“两层 64-channel Residual MLP + final Linear”。
-7. 当前训练脚本中位置重建使用了 `pred_scales[:, :3]` 作为 offset hack，需要改为独立 offset head。
-8. 当前 occupancy loss target 全部置 1，尚未按各尺度真实 occupancy 坐标构造 BCE target。
-9. 当前 camera sampling 是随机采样，尚未实现 8x 候选可见性评分。
-10. 当前 RGB/perceptual loss 是 full-image loss，尚未按 chunk/depth mask 限制监督区域。
-11. 当前 `pyproject.toml` 中没有 AutoEncoder 必需依赖声明；仓库也没有 `requirements.txt`。
-12. 当前未看到 AutoEncoder 相关单元测试或 smoke test。
+1. 当前 LFQ 仍保留旧接口内部的 `codebook_dim=12` bit 输出；Step 3 已添加临时 `12->4` 回投影，Step 4 需要正式重构为 `4 -> 12 bits -> 4`。
+2. 当前 decoder heads 是 `MinkowskiConvolution(1x1)`，不是论文 Appendix C 的“两层 64-channel Residual MLP + final Linear”。
+3. 当前训练脚本中位置重建使用了 `pred_scales[:, :3]` 作为 offset hack，需要改为独立 offset head。
+4. 当前 occupancy loss target 全部置 1，尚未按各尺度真实 occupancy 坐标构造 BCE target。
+5. 当前 camera sampling 是随机采样，尚未实现 8x 候选可见性评分。
+6. 当前 RGB/perceptual loss 是 full-image loss，尚未按 chunk/depth mask 限制监督区域。
 
 ### 2.3 当前进度判断
 
@@ -393,6 +381,43 @@ Commit:
 git add nanochat/sparse_autoencoder.py tests
 git commit -m "feat: align sparse autoencoder backbone with gsgpt"
 ```
+
+执行结果（2026-06-05）：
+
+1. 已重构 `nanochat/sparse_autoencoder.py`：
+   - 新增 `AutoencoderConfig`
+   - 新增 `resolve_autoencoder_config(...)`
+   - 新增 `is_minkowski_available(...)` / `require_minkowski(...)` 延迟依赖检查
+2. Scene backbone 配置已对齐：
+   - input `224`
+   - stem `128`
+   - encoder `(256,512,512)`
+   - bottleneck `512`
+   - latent projection `4`
+   - decoder `(512,256,128)`
+   - decoded feature dim `128`
+   - downsample stages `3`
+3. Object backbone 配置已对齐：
+   - input `416`
+   - stem `128`
+   - encoder `(256,512)`
+   - latent projection `4`
+   - decoder `(256,128)`
+   - decoded feature dim `128`
+   - downsample stages `2`
+4. 已删除 `base_channels=32` 通道路径。
+5. 已删除 `codebook_dim` 直接作为 sparse latent channel 的做法；当前 sparse latent channel 为 `4`。
+6. 由于 LFQ 正式重构属于 Step 4，当前 Step 3 里临时保留旧 LFQ bit 输出，并通过 `lfq_to_latent` 回投影到 `4` 维供 decoder 使用。
+7. 已同步 `scripts/gsgpt_train_autoencoder.py`：
+   - `Sparse3DAutoencoder(mode="scene")`
+   - CUDA extension 依赖改为训练开始时检查，本地 import 不再直接失败
+8. 已新增本地配置单元测试：
+
+```bash
+conda run -n dl_env python -m pytest tests/test_gaussian_grid.py tests/test_sparse_autoencoder_config.py -q
+```
+
+结果：`12 passed`。
 
 ### Step 4. 重构 LFQ：4-channel latent + 4096 token
 

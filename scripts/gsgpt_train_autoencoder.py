@@ -19,11 +19,33 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchvision
-import MinkowskiEngine as ME
 
 from nanochat.gaussian_grid import project_gaussians_to_grid, GaussianEncodingHeads, make_minkowski_coords
 from nanochat.sparse_autoencoder import Sparse3DAutoencoder
-from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+
+try:
+    import MinkowskiEngine as ME
+except ImportError:  # pragma: no cover - depends on CUDA/Linux runtime
+    ME = None
+
+try:
+    from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
+except ImportError:  # pragma: no cover - depends on CUDA extension runtime
+    GaussianRasterizationSettings = None
+    GaussianRasterizer = None
+
+
+def require_training_extensions():
+    missing = []
+    if ME is None:
+        missing.append("MinkowskiEngine")
+    if GaussianRasterizationSettings is None or GaussianRasterizer is None:
+        missing.append("diff_gaussian_rasterization")
+    if missing:
+        raise ImportError(
+            "GSGPT autoencoder training requires CUDA/Linux runtime extensions: "
+            + ", ".join(missing)
+        )
 
 
 # ==============================================================================
@@ -297,6 +319,7 @@ class VGGPerceptualLoss(nn.Module):
 # ==============================================================================
 
 def train(args):
+    require_training_extensions()
     device = torch.device(args.device_type or ("cuda" if torch.cuda.is_available() else "cpu"))
     print(f"Device: {device}")
 
@@ -319,7 +342,7 @@ def train(args):
     # --- Build model ---
     model = Sparse3DAutoencoder(
         in_channels=in_channels,
-        base_channels=BASE_CHANNELS,
+        mode="scene",
         codebook_size=CODEBOOK_SIZE,
     ).to(device)
     # Perceptual loss

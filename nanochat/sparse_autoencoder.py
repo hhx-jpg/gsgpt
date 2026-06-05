@@ -1,41 +1,110 @@
 """
-GSGPT Sparse 3D Convolutional Autoencoder.
+GSGPT sparse 3D convolutional AutoEncoder backbone.
 
-Architecture follows L3DG [Roessle et al. 2024] with GSGPT modifications:
-  - 3 downsampling stages (scenes: 0.025m → 0.2m voxel, 512× volume compression)
-  - Lookup-Free Quantization (LFQ) instead of VQ
-  - Occupancy prediction in decoder upsampling layers (BCE loss)
-  - Per-attribute decoding heads (scales, rotations, opacities, SH)
-
-Reference:
-  L3DG Section 3.4, GSGPT Section 3.1 + Appendix C
+This module keeps the real MinkowskiEngine implementation path intact, but
+imports MinkowskiEngine lazily so local CPU-only debugging can still validate
+configuration and non-ME helpers.
 """
 
-import math
+from dataclasses import dataclass
+from typing import Literal
+
 import torch
 import torch.nn as nn
-import MinkowskiEngine as ME
+
 from .autoencoder import LFQ
+from .gaussian_grid import OBJECT_FEATURE_DIM, SCENE_FEATURE_DIM
+
+try:
+    import MinkowskiEngine as ME
+except ImportError:  # pragma: no cover - exercised only on machines without ME
+    ME = None
 
 
-# ---------------------------------------------------------------------------
-# Building blocks (following L3DG Section 3.4)
-# ---------------------------------------------------------------------------
+Mode = Literal["scene", "object"]
+
+
+def is_minkowski_available() -> bool:
+    return ME is not None
+
+
+def require_minkowski():
+    if ME is None:
+        raise ImportError(
+            "MinkowskiEngine is required for Sparse3DAutoencoder. "
+            "Install it in the CUDA/Linux environment used for final training."
+        )
+    return ME
+
+
+@dataclass(frozen=True)
+class AutoencoderConfig:
+    mode: Mode
+    input_channels: int
+    stem_channels: int
+    encoder_channels: tuple[int, ...]
+    bottleneck_channels: int
+    latent_channels: int
+    decoder_stem_channels: int
+    decoder_channels: tuple[int, ...]
+    decoded_feature_dim: int
+    codebook_size: int
+    downsample_stages: int
+
+
+def resolve_autoencoder_config(
+    mode: Mode = "scene",
+    *,
+    input_channels: int | None = None,
+    latent_channels: int = 4,
+    codebook_size: int = 4096,
+) -> AutoencoderConfig:
+    if mode not in {"scene", "object"}:
+        raise ValueError(f"mode must be 'scene' or 'object', got {mode!r}")
+
+    expected_input = SCENE_FEATURE_DIM if mode == "scene" else OBJECT_FEATURE_DIM
+    if input_channels is None:
+        input_channels = expected_input
+    if input_channels != expected_input:
+        raise ValueError(f"{mode} autoencoder expects input_channels={expected_input}, got {input_channels}")
+
+    if mode == "scene":
+        encoder_channels = (256, 512, 512)
+        decoder_channels = (512, 256, 128)
+    else:
+        encoder_channels = (256, 512)
+        decoder_channels = (256, 128)
+
+    return AutoencoderConfig(
+        mode=mode,
+        input_channels=input_channels,
+        stem_channels=128,
+        encoder_channels=encoder_channels,
+        bottleneck_channels=512,
+        latent_channels=latent_channels,
+        decoder_stem_channels=512,
+        decoder_channels=decoder_channels,
+        decoded_feature_dim=128,
+        codebook_size=codebook_size,
+        downsample_stages=len(encoder_channels),
+    )
+
 
 class ResBlock(nn.Module):
-    """Residual block with optional channel change via 1×1 skip projection."""
+    """Sparse residual block with optional 1x1 skip projection."""
 
-    def __init__(self, in_ch, out_ch=None, dimension=3):
+    def __init__(self, in_ch: int, out_ch: int | None = None, dimension: int = 3):
         super().__init__()
+        me = require_minkowski()
         out_ch = out_ch or in_ch
-        self.conv1 = ME.MinkowskiConvolution(in_ch, out_ch, kernel_size=3, dimension=dimension)
-        self.bn1 = ME.MinkowskiBatchNorm(out_ch)
-        self.conv2 = ME.MinkowskiConvolution(out_ch, out_ch, kernel_size=3, dimension=dimension)
-        self.bn2 = ME.MinkowskiBatchNorm(out_ch)
-        self.relu = ME.MinkowskiReLU()
+        self.conv1 = me.MinkowskiConvolution(in_ch, out_ch, kernel_size=3, dimension=dimension)
+        self.bn1 = me.MinkowskiBatchNorm(out_ch)
+        self.conv2 = me.MinkowskiConvolution(out_ch, out_ch, kernel_size=3, dimension=dimension)
+        self.bn2 = me.MinkowskiBatchNorm(out_ch)
+        self.relu = me.MinkowskiReLU()
         self.skip = None
         if in_ch != out_ch:
-            self.skip = ME.MinkowskiConvolution(in_ch, out_ch, kernel_size=1, dimension=dimension)
+            self.skip = me.MinkowskiConvolution(in_ch, out_ch, kernel_size=1, dimension=dimension)
 
     def forward(self, x):
         residual = self.skip(x) if self.skip is not None else x
@@ -45,198 +114,199 @@ class ResBlock(nn.Module):
         out = self.conv2(out)
         out = self.bn2(out)
         out = out + residual
-        out = self.relu(out)
-        return out
+        return self.relu(out)
 
 
 class DownBlock(nn.Module):
-    """
-    L3DG downsampling block:
-      "two residual blocks, where the first doubles the number of channels,
-       followed by a convolutional block with stride 2"
-    """
+    """Two residual blocks followed by stride-2 sparse convolution."""
 
-    def __init__(self, in_ch, out_ch, dimension=3):
+    def __init__(self, in_ch: int, out_ch: int, dimension: int = 3):
         super().__init__()
-        self.res1 = ResBlock(in_ch, out_ch, dimension)       # doubles channels
+        me = require_minkowski()
+        self.res1 = ResBlock(in_ch, out_ch, dimension)
         self.res2 = ResBlock(out_ch, out_ch, dimension)
         self.down = nn.Sequential(
-            ME.MinkowskiConvolution(out_ch, out_ch, kernel_size=3, stride=2, dimension=dimension),
-            ME.MinkowskiBatchNorm(out_ch),
-            ME.MinkowskiReLU(),
+            me.MinkowskiConvolution(out_ch, out_ch, kernel_size=3, stride=2, dimension=dimension),
+            me.MinkowskiBatchNorm(out_ch),
+            me.MinkowskiReLU(),
         )
 
     def forward(self, x):
         x = self.res1(x)
         x = self.res2(x)
-        x = self.down(x)
-        return x
+        return self.down(x)
 
 
 class UpBlock(nn.Module):
-    """
-    L3DG upsampling block:
-      "two residual blocks, where the first halves the number of channels,
-       followed by a generative transpose convolution block with stride 2"
-    Includes an occupancy prediction head for pruning (BCE loss during training).
-    """
+    """Two residual blocks followed by generative transpose convolution."""
 
-    def __init__(self, in_ch, out_ch, dimension=3):
+    def __init__(self, in_ch: int, out_ch: int, dimension: int = 3):
         super().__init__()
-        self.res1 = ResBlock(in_ch, out_ch, dimension)       # halves channels
+        me = require_minkowski()
+        self.res1 = ResBlock(in_ch, out_ch, dimension)
         self.res2 = ResBlock(out_ch, out_ch, dimension)
-        # Generative transpose conv: creates new spatial coordinates (L3DG Sec 3.2.2)
-        self.up = ME.MinkowskiGenerativeConvolutionTranspose(
-            out_ch, out_ch, kernel_size=3, stride=2, dimension=dimension,
+        self.up = me.MinkowskiGenerativeConvolutionTranspose(
+            out_ch,
+            out_ch,
+            kernel_size=3,
+            stride=2,
+            dimension=dimension,
         )
-        # Occupancy prediction: per-voxel classification (occupied vs free)
-        self.occ_head = nn.Sequential(
-            ME.MinkowskiConvolution(out_ch, 1, kernel_size=1, dimension=dimension),
-        )
+        self.occ_head = me.MinkowskiConvolution(out_ch, 1, kernel_size=1, dimension=dimension)
 
     def forward(self, x):
         x = self.res1(x)
         x = self.res2(x)
-        occ_logits = self.occ_head(x)
         x = self.up(x)
+        occ_logits = self.occ_head(x)
         return x, occ_logits
 
 
-# ---------------------------------------------------------------------------
-# Sparse 3D Autoencoder (GSGPT version)
-# ---------------------------------------------------------------------------
-
 class Sparse3DAutoencoder(nn.Module):
     """
-    GSGPT scene autoencoder with 3-stage sparse CNN + LFQ.
+    GSGPT sparse CNN AutoEncoder backbone.
 
-    Encoder channel progression (base=32):
-      in_ch → 32 → 64 → 128 → 256 → 512 → codebook_dim
+    Scene path:
+      224 -> 128 -> 256 -> 512 -> 512 -> latent 4
 
-    Decoder channel progression:
-      codebook_dim → 512 → 256 → 128 → 64 → 32 → in_ch
+    Object path:
+      416 -> 128 -> 256 -> 512 -> latent 4
+
+    LFQ currently receives 4-channel latents. Until Step 4 moves the inferred
+    4 -> 12 bits -> 4 mapping into LFQ itself, this module projects the current
+    LFQ bit output back to 4 channels for the decoder.
     """
 
-    def __init__(self, in_channels, base_channels=32, codebook_size=4096):
+    def __init__(
+        self,
+        in_channels: int | None = None,
+        *,
+        mode: Mode = "scene",
+        latent_channels: int = 4,
+        codebook_size: int = 4096,
+        dimension: int = 3,
+    ):
         super().__init__()
-        self.codebook_dim = int(math.log2(codebook_size))  # 12
-        self.in_channels = in_channels
-        ch = base_channels  # 32
+        me = require_minkowski()
+        self.config = resolve_autoencoder_config(
+            mode=mode,
+            input_channels=in_channels,
+            latent_channels=latent_channels,
+            codebook_size=codebook_size,
+        )
+        cfg = self.config
+        self.mode = cfg.mode
+        self.in_channels = cfg.input_channels
+        self.latent_channels = cfg.latent_channels
+        self.codebook_size = cfg.codebook_size
 
-        # ---- Encoder ----
-        # Input projection
         self.stem = nn.Sequential(
-            ME.MinkowskiConvolution(in_channels, ch, kernel_size=3, dimension=3),
-            ME.MinkowskiBatchNorm(ch),
-            ME.MinkowskiReLU(),
+            me.MinkowskiConvolution(cfg.input_channels, cfg.stem_channels, kernel_size=3, dimension=dimension),
+            me.MinkowskiBatchNorm(cfg.stem_channels),
+            me.MinkowskiReLU(),
         )
-        # 3 downsampling stages
-        self.enc_down1 = DownBlock(ch,     ch * 2)   #  32 →  64, stride 2
-        self.enc_down2 = DownBlock(ch * 2, ch * 4)   #  64 → 128, stride 2
-        self.enc_down3 = DownBlock(ch * 4, ch * 8)   # 128 → 256, stride 2
-        # Bottleneck
-        self.bottleneck = ResBlock(ch * 8, ch * 16)   # 256 → 512 (no stride change)
-        # Latent projection
-        self.to_latent = ME.MinkowskiConvolution(ch * 16, self.codebook_dim, kernel_size=3, dimension=3)
 
-        # ---- Quantization ----
-        self.lfq = LFQ(in_channels=self.codebook_dim, codebook_size=codebook_size)
+        encoder_blocks = []
+        prev = cfg.stem_channels
+        for out_ch in cfg.encoder_channels:
+            encoder_blocks.append(DownBlock(prev, out_ch, dimension))
+            prev = out_ch
+        self.encoder_blocks = nn.ModuleList(encoder_blocks)
+        self.bottleneck = ResBlock(prev, cfg.bottleneck_channels, dimension)
+        self.to_latent = me.MinkowskiConvolution(
+            cfg.bottleneck_channels,
+            cfg.latent_channels,
+            kernel_size=1,
+            dimension=dimension,
+        )
 
-        # ---- Decoder ----
-        # Latent expansion
+        self.lfq = LFQ(in_channels=cfg.latent_channels, codebook_size=cfg.codebook_size)
+        self.lfq_to_latent = nn.Linear(self.lfq.codebook_dim, cfg.latent_channels)
+
         self.from_latent = nn.Sequential(
-            ME.MinkowskiConvolution(self.codebook_dim, ch * 16, kernel_size=3, dimension=3),
-            ME.MinkowskiBatchNorm(ch * 16),
-            ME.MinkowskiReLU(),
-        )
-        # 3 upsampling stages (reverse order, each with occupancy head)
-        self.dec_up1 = UpBlock(ch * 16, ch * 8)   # 512 → 256, stride 2
-        self.dec_up2 = UpBlock(ch * 8,  ch * 4)   # 256 → 128, stride 2
-        self.dec_up3 = UpBlock(ch * 4,  ch * 2)   # 128 →  64, stride 2
-        # Final refinement
-        self.dec_final = nn.Sequential(
-            ResBlock(ch * 2, ch * 2),
-            ResBlock(ch * 2, ch * 2),
-            ME.MinkowskiConvolution(ch * 2, in_channels, kernel_size=3, dimension=3),
+            me.MinkowskiConvolution(cfg.latent_channels, cfg.decoder_stem_channels, kernel_size=3, dimension=dimension),
+            me.MinkowskiBatchNorm(cfg.decoder_stem_channels),
+            me.MinkowskiReLU(),
         )
 
-        # ---- Per-attribute decoding heads (GSGPT Appendix C) ----
-        # Input features are packed as: [scales(3), rotations(4), opacities(1), shs(C)]
-        self.head_scales = ME.MinkowskiConvolution(in_channels, 3, kernel_size=1, dimension=3)
-        self.head_rotations = ME.MinkowskiConvolution(in_channels, 4, kernel_size=1, dimension=3)
-        self.head_opacities = ME.MinkowskiConvolution(in_channels, 1, kernel_size=1, dimension=3)
-        sh_dim = in_channels - 8  # 3+4+1 = 8 reserved for scales/rot/opacity
-        self.head_shs = ME.MinkowskiConvolution(in_channels, max(sh_dim, 1), kernel_size=1, dimension=3)
+        decoder_blocks = []
+        prev = cfg.decoder_stem_channels
+        for out_ch in cfg.decoder_channels:
+            decoder_blocks.append(UpBlock(prev, out_ch, dimension))
+            prev = out_ch
+        self.decoder_blocks = nn.ModuleList(decoder_blocks)
+
+        self.dec_final = nn.Sequential(
+            ResBlock(prev, cfg.decoded_feature_dim, dimension),
+            ResBlock(cfg.decoded_feature_dim, cfg.decoded_feature_dim, dimension),
+        )
+
+        # Temporary simple prediction heads. Step 5 replaces these with the
+        # Appendix C residual MLP heads and adds offset/color-specific outputs.
+        self.head_scales = me.MinkowskiConvolution(cfg.decoded_feature_dim, 3, kernel_size=1, dimension=dimension)
+        self.head_rotations = me.MinkowskiConvolution(cfg.decoded_feature_dim, 4, kernel_size=1, dimension=dimension)
+        self.head_opacities = me.MinkowskiConvolution(cfg.decoded_feature_dim, 1, kernel_size=1, dimension=dimension)
+        attr_tail_dim = 12 if cfg.mode == "object" else 3
+        self.head_tail = me.MinkowskiConvolution(cfg.decoded_feature_dim, attr_tail_dim, kernel_size=1, dimension=dimension)
+
+    def encode(self, sparse_tensor):
+        x = self.stem(sparse_tensor)
+        for block in self.encoder_blocks:
+            x = block(x)
+        x = self.bottleneck(x)
+        return self.to_latent(x)
+
+    def quantize(self, latent_sparse):
+        me = require_minkowski()
+        bit_features, indices = self.lfq(latent_sparse.F)
+        quantized_latents = self.lfq_to_latent(bit_features)
+        quantized_sparse = me.SparseTensor(
+            features=quantized_latents,
+            coordinate_map_key=latent_sparse.coordinate_map_key,
+            coordinate_manager=latent_sparse.coordinate_manager,
+        )
+        return quantized_sparse, quantized_latents, indices
+
+    def decode(self, quantized_sparse):
+        x = self.from_latent(quantized_sparse)
+        occ_logits = []
+        for block in self.decoder_blocks:
+            x, occ = block(x)
+            occ_logits.append(occ)
+        decoded = self.dec_final(x)
+        return decoded, occ_logits
 
     def forward(self, sparse_tensor):
-        """
-        Args:
-            sparse_tensor: ME.SparseTensor with voxelized Gaussian features.
+        latent_sparse = self.encode(sparse_tensor)
+        quantized_sparse, quantized_latents, indices = self.quantize(latent_sparse)
+        decoded, occ_logits = self.decode(quantized_sparse)
 
-        Returns:
-            quantized_features: (M, codebook_dim) LFQ latent per occupied voxel
-            indices:            (M,)          LFQ codebook indices (0..codebook_size-1)
-            pred_scales:        (M, 3)
-            pred_rotations:     (M, 4)
-            pred_opacities:     (M, 1)
-            pred_shs:           (M, C)
-            occ_logits:         list of ME.SparseTensor, occupancy logits per upsampling stage
-        """
-        # ---- Encode ----
-        x = self.stem(sparse_tensor)
-        x = self.enc_down1(x)
-        x = self.enc_down2(x)
-        x = self.enc_down3(x)
-        x = self.bottleneck(x)
-        z_e = self.to_latent(x)                          # latent features before quantization
-
-        # ---- Quantize (LFQ) ----
-        features = z_e.F                                 # (M, codebook_dim)
-        quantized_features, indices = self.lfq(features) # (M, codebook_dim), (M,)
-
-        # Rebuild sparse tensor with quantized features at bottleneck coordinates
-        quantized_sparse = ME.SparseTensor(
-            features=quantized_features,
-            coordinate_map_key=z_e.coordinate_map_key,
-            coordinate_manager=z_e.coordinate_manager,
-        )
-
-        # ---- Decode ----
-        x = self.from_latent(quantized_sparse)
-        x, occ1 = self.dec_up1(x)
-        x, occ2 = self.dec_up2(x)
-        x, occ3 = self.dec_up3(x)
-        decoded = self.dec_final(x)
-
-        # ---- Multi-head prediction ----
         pred_scales = self.head_scales(decoded).F
         pred_rotations = self.head_rotations(decoded).F
         pred_opacities = self.head_opacities(decoded).F
-        pred_shs = self.head_shs(decoded).F
+        pred_tail = self.head_tail(decoded).F
 
-        occ_logits = [occ1, occ2, occ3]
-        return quantized_features, indices, pred_scales, pred_rotations, pred_opacities, pred_shs, occ_logits
+        return (
+            quantized_latents,
+            indices,
+            pred_scales,
+            pred_rotations,
+            pred_opacities,
+            pred_tail,
+            occ_logits,
+        )
 
-
-# ---------------------------------------------------------------------------
-# Smoke test
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    print("=== GSGPT Sparse3DAutoencoder ===")
-    in_ch = 27  # pos_offset(3) + scale(3) + rot(4) + opacity(1) + sh(16)
-    model = Sparse3DAutoencoder(in_channels=in_ch, base_channels=32, codebook_size=4096)
-    num_params = sum(p.numel() for p in model.parameters())
-    print(f"  in_channels: {in_ch}")
-    print(f"  codebook_dim: {model.codebook_dim}")
-    print(f"  total params: {num_params/1e6:.2f}M")
-    print(f"  LFQ in: {model.codebook_dim}, out: {model.codebook_dim} (binarized)")
-
-    # Print architecture summary
-    print(f"\n  Encoder: stem({in_ch}→32) → Down(32→64) → Down(64→128) → "
-          f"Down(128→256) → Bottleneck(256→512) → Latent(512→{model.codebook_dim})")
-    print(f"  LFQ: sign({model.codebook_dim}) → codebook indices (0..4095)")
-    print(f"  Decoder: Latent({model.codebook_dim}→512) → Up(512→256) → "
-          f"Up(256→128) → Up(128→64) → Final(64→{in_ch})")
-    print(f"  Occupancy heads: 3 (one per upsampling stage)")
-    print(f"  Output heads: scales(3), rotations(4), opacities(1), shs({in_ch-8})")
+    for mode in ("scene", "object"):
+        cfg = resolve_autoencoder_config(mode=mode)
+        print(f"=== GSGPT Sparse3DAutoencoder ({mode}) ===")
+        print(f"  input_channels: {cfg.input_channels}")
+        print(f"  stem_channels: {cfg.stem_channels}")
+        print(f"  encoder_channels: {cfg.encoder_channels}")
+        print(f"  downsample_stages: {cfg.downsample_stages}")
+        print(f"  latent_channels: {cfg.latent_channels}")
+        print(f"  decoder_channels: {cfg.decoder_channels}")
+        print(f"  decoded_feature_dim: {cfg.decoded_feature_dim}")
+    if not is_minkowski_available():
+        print("MinkowskiEngine is not installed; model construction skipped.")
